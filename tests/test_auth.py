@@ -7,6 +7,8 @@ NEVER asserts on cookie VALUES — only field names and metadata.
 import dataclasses
 import datetime
 import json
+import logging
+import os
 from pathlib import Path
 from unittest.mock import mock_open, patch
 
@@ -596,3 +598,176 @@ class TestCookieFileManagerLoad:
             mgr = CookieFileManager("taobao", cookies_path="/fake/taobao.json")
             result = mgr.load()
             assert result == {}
+
+
+# ═══════════════════════════════════════════════════════════════
+# CookieFileManager.update_cookies() — atomic persistence
+# ═══════════════════════════════════════════════════════════════
+
+class TestCookieFileManagerUpdateCookies:
+    """Atomic cookie merge preserving existing keys and failing silently on I/O errors."""
+
+    def test_update_cookies_merges_atomically_and_preserves_keys(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        original = {
+            "_m_h5_tk": "old_token_111",
+            "_m_h5_tk_enc": "old_enc_111",
+            "cookie2": "keep_cookie2",
+            "_tb_token_": "keep_tb_token",
+            "cna": "keep_cna",
+        }
+        cookie_file.write_text(json.dumps(original), encoding="utf-8")
+
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+        chmod_calls: list[tuple[str, int]] = []
+        real_chmod = os.chmod
+
+        def _track_chmod(path, mode):
+            chmod_calls.append((str(path), mode))
+            return real_chmod(path, mode)
+
+        with patch("cn_scraper_mcp.auth.os.chmod", side_effect=_track_chmod):
+            updated = mgr.update_cookies(
+                {"_m_h5_tk": "rotated_token_222", "_m_h5_tk_enc": "rotated_enc_222"}
+            )
+
+        assert updated is True
+        assert any(mode == 0o600 for _, mode in chmod_calls)
+        saved = json.loads(cookie_file.read_text(encoding="utf-8"))
+        assert saved == {
+            "_m_h5_tk": "rotated_token_222",
+            "_m_h5_tk_enc": "rotated_enc_222",
+            "cookie2": "keep_cookie2",
+            "_tb_token_": "keep_tb_token",
+            "cna": "keep_cna",
+        }
+        # No leftover temporary files in cookie directory
+        assert [p.name for p in tmp_path.iterdir()] == ["taobao.json"]
+
+    def test_update_cookies_noop_when_values_unchanged(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "same_token"}), encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        with patch("cn_scraper_mcp.auth.os.replace") as mock_replace:
+            updated = mgr.update_cookies({"_m_h5_tk": "same_token"})
+
+        assert updated is False
+        mock_replace.assert_not_called()
+
+    def test_update_cookies_missing_file_returns_false_silently(self, tmp_path):
+        missing_file = tmp_path / "missing.json"
+        mgr = CookieFileManager("taobao", cookies_path=str(missing_file))
+
+        assert mgr.update_cookies({"_m_h5_tk": "new_token"}) is False
+        assert not missing_file.exists()
+
+    def test_update_cookies_readonly_oserror_returns_false_and_cleans_tmp(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_token"}), encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        with patch("cn_scraper_mcp.auth.os.replace", side_effect=PermissionError("read-only")):
+            updated = mgr.update_cookies({"_m_h5_tk": "new_token"})
+
+        assert updated is False
+        assert json.loads(cookie_file.read_text(encoding="utf-8")) == {"_m_h5_tk": "old_token"}
+        assert [p.name for p in tmp_path.iterdir()] == ["taobao.json"]
+
+    def test_update_cookies_non_dict_json_returns_false_silently(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text("[]", encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        assert mgr.update_cookies({"_m_h5_tk": "new_token"}) is False
+        assert cookie_file.read_text(encoding="utf-8") == "[]"
+
+    def test_update_cookies_never_logs_cookie_values(self, tmp_path, caplog):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_secret_val"}), encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        with caplog.at_level(logging.DEBUG, logger="cn_scraper_mcp.auth"):
+            assert mgr.update_cookies({"_m_h5_tk": "new_secret_val"}) is True
+
+        assert "new_secret_val" not in caplog.text
+        assert "old_secret_val" not in caplog.text
+        assert "_m_h5_tk" in caplog.text
+
+    def test_update_cookies_preserves_default_path_symlink(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("TAOBAO_COOKIES_FILE", raising=False)
+        real_dir = tmp_path / "real"
+        link_dir = tmp_path / "default_cookies"
+        real_dir.mkdir()
+        link_dir.mkdir()
+
+        target_file = real_dir / "taobao.json"
+        target_file.write_text(
+            json.dumps({"_m_h5_tk": "old_tk", "cookie2": "keep_c2"}),
+            encoding="utf-8",
+        )
+        symlink_file = link_dir / "taobao.json"
+        symlink_file.symlink_to(target_file)
+        monkeypatch.setattr("cn_scraper_mcp.auth.DEFAULT_COOKIE_DIR", link_dir)
+
+        mgr = CookieFileManager("taobao")
+        assert mgr.update_cookies({"_m_h5_tk": "rotated_tk"}) is True
+        assert symlink_file.is_symlink() is True
+        assert json.loads(target_file.read_text(encoding="utf-8")) == {
+            "_m_h5_tk": "rotated_tk",
+            "cookie2": "keep_c2",
+        }
+        assert [p.name for p in real_dir.iterdir()] == ["taobao.json"]
+        assert [p.name for p in link_dir.iterdir()] == ["taobao.json"]
+
+    def test_update_cookies_preserves_posix_uid_gid_on_tmp_file(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_tk"}), encoding="utf-8")
+        resolved_target = cookie_file.resolve()
+
+        chown_calls: list[tuple[str, int, int]] = []
+
+        def fake_chown(path, uid, gid):
+            chown_calls.append((str(path), uid, gid))
+
+        real_stat = Path.stat
+
+        def fake_stat(self, *args, **kwargs):
+            st = real_stat(self, *args, **kwargs)
+            if self == resolved_target:
+                return SimpleNamespace(st_uid=1000, st_gid=1001, st_mtime_ns=st.st_mtime_ns)
+            return st
+
+        monkeypatch.setattr("cn_scraper_mcp.auth.os.chown", fake_chown, raising=False)
+        monkeypatch.setattr(Path, "stat", fake_stat)
+
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+        assert mgr.update_cookies({"_m_h5_tk": "new_tk"}) is True
+        assert len(chown_calls) == 1
+        tmp_arg, uid_arg, gid_arg = chown_calls[0]
+        assert Path(tmp_arg).parent == resolved_target.parent
+        assert (uid_arg, gid_arg) == (1000, 1001)
+
+
+# ═══════════════════════════════════════════════════════════════
+# AuthProfile.resolve_login_port() — CDP port env override
+# ═══════════════════════════════════════════════════════════════
+
+class TestAuthProfileLoginPort:
+    """CDP login port defaults and environment variable overrides."""
+
+    def test_taobao_default_port_is_9222(self, monkeypatch):
+        monkeypatch.delenv("TAOBAO_CDP_PORT", raising=False)
+        assert AUTH_PROFILES["taobao"].resolve_login_port() == 9222
+
+    def test_taobao_cdp_port_env_override(self, monkeypatch):
+        monkeypatch.setenv("TAOBAO_CDP_PORT", "9333")
+        assert AUTH_PROFILES["taobao"].resolve_login_port() == 9333
+
+    @pytest.mark.parametrize("bad_port", ["abc", "80", "70000"])
+    def test_taobao_cdp_port_invalid_raises_value_error(self, monkeypatch, bad_port):
+        monkeypatch.setenv("TAOBAO_CDP_PORT", bad_port)
+        with pytest.raises(ValueError, match="TAOBAO_CDP_PORT"):
+            AUTH_PROFILES["taobao"].resolve_login_port()

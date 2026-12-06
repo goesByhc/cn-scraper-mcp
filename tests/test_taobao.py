@@ -3,11 +3,25 @@
 ALL mocks — no real network, filesystem, or Chrome.
 """
 
-from unittest.mock import MagicMock, Mock
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from cn_scraper_mcp.engines.taobao import TaobaoAPIError, TaobaoAuthError, TaobaoEngine
+from cn_scraper_mcp import server
+from cn_scraper_mcp.auth import read_file_signature
+from cn_scraper_mcp.engines.taobao import (
+    DEFAULT_MIN_INTERVAL,
+    MAX_MIN_INTERVAL,
+    TaobaoAPIError,
+    TaobaoAuthError,
+    TaobaoEngine,
+)
+from cn_scraper_mcp.errors import RateLimitError
 from cn_scraper_mcp.http import HttpClient
 
 # ── Fixtures ─────────────────────────────────────────────────────────────
@@ -321,10 +335,10 @@ class TestTaobaoItemDetail:
         assert result["price"] == "990"
         assert result["shop"] == "测试店铺"
 
-    def test_rate_limited_mtop_falls_back_to_item_page(self, engine):
+    def test_empty_or_api_error_mtop_falls_back_to_item_page(self, engine):
         engine._mtop = Mock(return_value={
-            "ret": ["RGV587_ERROR::SM::请稍后重试"],
-            "data": {"url": "https://item.taobao.com/item.htm?id=123456"},
+            "ret": ["FAIL_SYS_HSF_INVOKE_ERROR::服务异常"],
+            "data": {},
         })
         body = """
         <script>var itemId = '123456';</script>
@@ -348,7 +362,7 @@ class TestTaobaoItemDetail:
 
     def test_platform_error_is_not_mislabeled_as_not_found(self, engine):
         engine._mtop = Mock(return_value={
-            "ret": ["RGV587_ERROR::SM::请稍后重试"],
+            "ret": ["FAIL_SYS_HSF_INVOKE_ERROR::服务异常"],
             "data": {},
         })
         engine.session.get.return_value = MagicMock(status_code=503, text="")
@@ -356,3 +370,303 @@ class TestTaobaoItemDetail:
 
         with pytest.raises(TaobaoAPIError):
             engine.item_detail("123456")
+
+    def test_rate_limited_mtop_propagates_immediately_without_page_or_search_fallback(self, engine):
+        engine._mtop = Mock(side_effect=RateLimitError("Taobao risk control triggered (RGV587)"))
+        engine.session.get.return_value = MagicMock(status_code=200, text="<span class='mainTitle--x' title='should not be read'>x</span>")
+        engine.search = Mock(return_value={"items": []})
+
+        with pytest.raises(RateLimitError) as exc_info:
+            engine.item_detail("123456")
+
+        assert exc_info.value.code == "RATE_LIMITED"
+        engine.session.get.assert_not_called()
+        engine.search.assert_not_called()
+
+    def test_rate_limited_ret_payload_propagates_without_page_fallback(self, engine):
+        engine._mtop = Mock(return_value={
+            "ret": ["RGV587_ERROR::SM::请稍后重试"],
+            "data": {},
+        })
+        engine.session.get.return_value = MagicMock(status_code=200, text="")
+        engine.search = Mock(return_value={"items": []})
+
+        with pytest.raises(RateLimitError) as exc_info:
+            engine.item_detail("123456")
+
+        assert exc_info.value.code == "RATE_LIMITED"
+        engine.session.get.assert_not_called()
+        engine.search.assert_not_called()
+
+    def test_auth_error_mtop_propagates_without_page_or_search_fallback(self, engine):
+        engine._mtop = Mock(side_effect=TaobaoAuthError("Session expired"))
+        engine.session.get.return_value = MagicMock(status_code=200, text="")
+        engine.search = Mock(return_value={"items": []})
+
+        with pytest.raises(TaobaoAuthError):
+            engine.item_detail("123456")
+
+        engine.session.get.assert_not_called()
+        engine.search.assert_not_called()
+
+
+class TestTaobaoTokenPersistence:
+    """Rotated MTOP session tokens are persisted atomically to the cookie JSON file."""
+
+    def test_rotated_tokens_persisted_and_existing_keys_preserved(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps(
+                {
+                    "_m_h5_tk": "initial_tk_1000",
+                    "_m_h5_tk_enc": "initial_enc",
+                    "cookie2": "keep_cookie2",
+                    "_tb_token_": "keep_tb_token",
+                    "cna": "keep_cna",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+        calls = {"count": 0}
+
+        def fake_get_json(url, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                eng.session.cookies.set("_m_h5_tk", "rotated_tk_2000", domain=".taobao.com")
+                eng.session.cookies.set("_m_h5_tk_enc", "rotated_enc", domain=".taobao.com")
+                return (200, {"ret": ["FAIL_SYS_TOKEN_EXPIRED::令牌过期"], "data": {}})
+            return (200, _normal_search_ret())
+
+        eng.http.get_json = Mock(side_effect=fake_get_json)
+
+        result = eng.search("测试商品", limit=2)
+
+        assert calls["count"] == 2
+        assert len(result["items"]) == 2
+        persisted = json.loads(cookie_file.read_text(encoding="utf-8"))
+        assert persisted == {
+            "_m_h5_tk": "rotated_tk_2000",
+            "_m_h5_tk_enc": "rotated_enc",
+            "cookie2": "keep_cookie2",
+            "_tb_token_": "keep_tb_token",
+            "cna": "keep_cna",
+        }
+        assert eng.cookies_file_sig == read_file_signature(cookie_file)
+
+    def test_multi_domain_same_name_cookies_avoid_cookie_conflict(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps(
+                {
+                    "_m_h5_tk": "initial_1000",
+                    "_tb_token_": "tb_1",
+                    "cookie2": "c2_1",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+        # Set conflicting _m_h5_tk across .tmall.com and .taobao.com
+        eng.session.cookies.set("_m_h5_tk", "tmallval_9999", domain=".tmall.com")
+        eng.session.cookies.set("_m_h5_tk", "taobaoval_2000", domain=".taobao.com")
+
+        # .taobao.com takes priority over .tmall.com without CookieConflict
+        assert eng._get_token() == "taobaoval"
+        eng._persist_rotated_cookies()
+        assert json.loads(cookie_file.read_text(encoding="utf-8"))["_m_h5_tk"] == "taobaoval_2000"
+
+        # h5api.m.taobao.com takes highest priority over .taobao.com and .tmall.com
+        eng.session.cookies.set("_m_h5_tk", "h5apival_3000", domain="h5api.m.taobao.com")
+        assert eng._get_token() == "h5apival"
+        eng._persist_rotated_cookies()
+        assert json.loads(cookie_file.read_text(encoding="utf-8"))["_m_h5_tk"] == "h5apival_3000"
+
+
+class TestTaobaoRiskControlAndInterval:
+    """RGV587 / FAIL_SYS_USER_VALIDATE abort immediately and request interval is configurable."""
+
+    @pytest.mark.parametrize(
+        "ret_value,expected_code",
+        [
+            (["RGV587_ERROR::SM::请稍后重试"], "RGV587"),
+            (["FAIL_SYS_USER_VALIDATE::验证失败"], "FAIL_SYS_USER_VALIDATE"),
+        ],
+    )
+    def test_mtop_risk_control_raises_rate_limit_without_retry(
+        self, engine, ret_value, expected_code
+    ):
+        engine.session.cookies.get.return_value = "abc123_1000"
+        engine.http.get_json = Mock(return_value=(200, {"ret": ret_value, "data": {}}))
+
+        with pytest.raises(RateLimitError) as exc_info:
+            engine.search("test", limit=5)
+
+        assert exc_info.value.code == "RATE_LIMITED"
+        assert expected_code in exc_info.value.message
+        assert engine.http.get_json.call_count == 1
+
+    def test_min_interval_defaults_to_two_seconds_and_honors_env(self, tmp_path, monkeypatch):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_1", "_tb_token_": "tb", "cookie2": "c2"}),
+            encoding="utf-8",
+        )
+
+        monkeypatch.delenv("TAOBAO_MIN_INTERVAL", raising=False)
+        assert TaobaoEngine(cookies_path=str(cookie_file)).http.rate_limit_interval == DEFAULT_MIN_INTERVAL
+        assert DEFAULT_MIN_INTERVAL == 2.0
+
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+        assert TaobaoEngine(cookies_path=str(cookie_file)).http.rate_limit_interval == 0.0
+
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "3.5")
+        assert TaobaoEngine(cookies_path=str(cookie_file)).http.rate_limit_interval == 3.5
+
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "1e308")
+        assert TaobaoEngine(cookies_path=str(cookie_file)).http.rate_limit_interval == MAX_MIN_INTERVAL
+        assert MAX_MIN_INTERVAL == 60.0
+
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "invalid")
+        assert TaobaoEngine(cookies_path=str(cookie_file)).http.rate_limit_interval == 2.0
+
+    def test_concurrent_search_serializes_and_enforces_min_interval(self, tmp_path, monkeypatch):
+        min_interval = 0.08
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", str(min_interval))
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_1000", "_tb_token_": "tb", "cookie2": "c2"}),
+            encoding="utf-8",
+        )
+
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+        start_times: list[float] = []
+        in_flight = 0
+        max_in_flight = 0
+        probe_lock = threading.Lock()
+        barrier = threading.Barrier(4)
+        payload = json.dumps(_normal_search_ret())
+
+        def fake_request(method, url, **kwargs):
+            nonlocal in_flight, max_in_flight
+            with probe_lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                start_times.append(time.monotonic())
+            time.sleep(0.005)
+            with probe_lock:
+                in_flight -= 1
+            return MagicMock(
+                status_code=200,
+                text=payload,
+                headers={"Content-Type": "application/json"},
+            )
+
+        eng.session.request = Mock(side_effect=fake_request)
+
+        def _worker(idx: int):
+            barrier.wait()
+            return eng.search(f"kw-{idx}", limit=1)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_worker, range(4)))
+
+        assert len(results) == 4
+        assert all(len(r["items"]) == 1 for r in results)
+        assert max_in_flight == 1
+        assert len(start_times) == 4
+        gaps = [start_times[i + 1] - start_times[i] for i in range(3)]
+        assert all(gap >= min_interval - 0.005 for gap in gaps), f"gaps too small: {gaps}"
+
+
+class TestTaobaoServerCaching:
+    """server.py caches TaobaoEngine and reloads on external cookie-file updates."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_cache(self):
+        server._taobao_engine = None
+        yield
+        server._taobao_engine = None
+
+    def test_reuses_engine_and_reloads_only_on_external_file_change(self, tmp_path, monkeypatch):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps(
+                {
+                    "_m_h5_tk": "tk_initial_1",
+                    "_m_h5_tk_enc": "enc_1",
+                    "_tb_token_": "tb_1",
+                    "cookie2": "c2_1",
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(cookie_file))
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+
+        eng1 = server._get_taobao_engine()
+        eng2 = server._get_taobao_engine()
+        assert eng1 is eng2
+
+        # Self-persisted token rotation must NOT force engine recreation
+        def fake_get_json(url, **kwargs):
+            eng1.session.cookies.set("_m_h5_tk", "tk_rotated_2", domain=".taobao.com")
+            return (200, _normal_search_ret())
+
+        eng1.http.get_json = Mock(side_effect=fake_get_json)
+        res = server.taobao_search("华为mate70", limit=1)
+        assert len(res["items"]) == 1
+        assert server._get_taobao_engine() is eng1
+
+        # External same-size overwrite with identical mtime MUST still reload engine
+        prev_stat = os.stat(cookie_file)
+        tmp_external = tmp_path / "taobao.tmp"
+        tmp_external.write_text(
+            json.dumps(
+                {
+                    "_m_h5_tk": "tk_rotated_9",
+                    "_m_h5_tk_enc": "enc_1",
+                    "_tb_token_": "tb_1",
+                    "cookie2": "c2_1",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp_external, cookie_file)
+        os.utime(cookie_file, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns))
+
+        eng3 = server._get_taobao_engine()
+        assert eng3 is not eng1
+        assert eng3.cookies["_m_h5_tk"] == "tk_rotated_9"
+
+    def test_server_maps_risk_control_to_rate_limited_error(self, tmp_path, monkeypatch):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_1", "_tb_token_": "tb", "cookie2": "c2"}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(cookie_file))
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+
+        eng = server._get_taobao_engine()
+        eng.http.get_json = Mock(
+            return_value=(200, {"ret": ["RGV587_ERROR::SM::请稍后重试"], "data": {}})
+        )
+
+        search_res = server.taobao_search("test", limit=5)
+        assert search_res["ok"] is False
+        assert search_res["error"]["code"] == "RATE_LIMITED"
+        assert search_res["error"]["retryable"] is True
+
+        with patch.object(eng.session, "get") as mock_get:
+            product_res = server.taobao_product("123456")
+        mock_get.assert_not_called()
+        assert product_res["ok"] is False
+        assert product_res["error"]["code"] == "RATE_LIMITED"
+        assert product_res["error"]["retryable"] is True

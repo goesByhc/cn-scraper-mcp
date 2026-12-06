@@ -52,6 +52,8 @@ Start:
 """
 
 import os
+import threading
+from typing import Any
 
 from fastmcp import FastMCP
 
@@ -146,15 +148,43 @@ mcp = FastMCP(
 # E-commerce tools
 # ═══════════════════════════════════════════════════════════════
 
+_taobao_engine_lock = threading.Lock()
+_taobao_engine: Any = None
+
+
+def _get_taobao_engine():
+    """Return a cached TaobaoEngine, recreating it when the cookie file changes on disk."""
+    global _taobao_engine
+    from cn_scraper_mcp.auth import CookieFileManager, read_file_signature
+    from cn_scraper_mcp.engines.taobao import TaobaoEngine
+
+    expected_path = CookieFileManager("taobao").resolve_path()
+
+    with _taobao_engine_lock:
+        current_sig = read_file_signature(expected_path)
+        if (
+            _taobao_engine is not None
+            and _taobao_engine.cookies_path == expected_path
+            and current_sig is not None
+            and _taobao_engine.cookies_file_sig == current_sig
+        ):
+            return _taobao_engine
+
+        _taobao_engine = None
+        engine = TaobaoEngine()
+        _taobao_engine = engine
+        return engine
+
 
 @mcp.tool()
 def taobao_search(keyword: str, limit: int = 10) -> dict:
-    """搜索淘宝/天猫商品。纯脚本，无需浏览器，不限流。
+    """搜索淘宝/天猫商品。纯脚本，无需浏览器。
 
     原理: curl_cffi 伪造 Chrome TLS 指纹 + MTOP HMAC-MD5 签名。
     需要 TAOBAO_COOKIES_FILE 环境变量或 ~/.cn-scraper-cookies/taobao.json。
 
-    并发安全: ✅ 纯 HTTP/REST API，无共享状态，任意并发调用安全。
+    并发安全: ⚠️ 进程内复用共享 TaobaoEngine 会话，并发调用自动串行化并按最小间隔限速
+    （可通过 TAOBAO_MIN_INTERVAL 调整，默认 2.0 秒）。
 
     Args:
         keyword: 搜索关键词，如 "华为mate70"
@@ -168,9 +198,9 @@ def taobao_search(keyword: str, limit: int = 10) -> dict:
         limit = _validate_limit(limit, default=10)
 
         # ── execution ───────────────────────────────────
-        from cn_scraper_mcp.engines.taobao import TaobaoAPIError, TaobaoAuthError, TaobaoEngine
+        from cn_scraper_mcp.engines.taobao import TaobaoAPIError, TaobaoAuthError
 
-        engine = TaobaoEngine()
+        engine = _get_taobao_engine()
         return engine.search(keyword, limit=limit)
     except ValidationError as e:
         return error_response(e)
@@ -191,6 +221,9 @@ def taobao_search(keyword: str, limit: int = 10) -> dict:
                 hint="在浏览器中重新登录淘宝，导出新的 cookie 文件替换旧文件。",
             )
         )
+    except RateLimitError as e:
+        record_error(e)
+        return error_response(e)
     except TaobaoAPIError:
         record_error(TaobaoAPIError("淘宝 API 返回错误"))
         return error_response(
@@ -736,7 +769,8 @@ def taobao_product(item_id: str) -> dict:
 
     item_id 来自 taobao_search 结果中 item 的 id 字段。
 
-    并发安全: ✅ 纯 HTTP/MTOP API。
+    并发安全: ⚠️ 与 taobao_search 复用同一共享会话，并发调用自动串行化并按最小间隔限速
+    （可通过 TAOBAO_MIN_INTERVAL 调整，默认 2.0 秒）。
 
     Args:
         item_id: 商品 ID
@@ -746,11 +780,40 @@ def taobao_product(item_id: str) -> dict:
     """
     try:
         item_id = _validate_item_id(item_id)
-        from cn_scraper_mcp.engines.taobao import TaobaoEngine
-        engine = TaobaoEngine()
+        from cn_scraper_mcp.engines.taobao import TaobaoAPIError, TaobaoAuthError
+
+        engine = _get_taobao_engine()
         return engine.item_detail(item_id)
     except ValidationError as e:
         return error_response(e)
+    except FileNotFoundError as e:
+        record_error(e)
+        return error_response(
+            CookieMissingError(
+                message="淘宝 Cookie 文件未找到",
+                hint="需要淘宝 cookie 文件。放置到 ~/.cn-scraper-cookies/taobao.json "
+                "或设置 TAOBAO_COOKIES_FILE 环境变量。详见 README。",
+            )
+        )
+    except TaobaoAuthError:
+        record_error(TaobaoAuthError("淘宝登录已过期"))
+        return error_response(
+            CookieExpiredError(
+                message="淘宝登录已过期",
+                hint="在浏览器中重新登录淘宝，导出新的 cookie 文件替换旧文件。",
+            )
+        )
+    except RateLimitError as e:
+        record_error(e)
+        return error_response(e)
+    except TaobaoAPIError:
+        record_error(TaobaoAPIError("淘宝 API 返回错误"))
+        return error_response(
+            PlatformError(
+                message="淘宝 API 返回错误",
+                hint="淘宝 MTOP API 返回了异常响应，请稍后重试。",
+            )
+        )
     except Exception as e:
         record_error(e)
         return error_response(e)

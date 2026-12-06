@@ -169,6 +169,8 @@ docker compose --profile remote up -d cn-scraper-http
 | `CN_SCRAPER_HOST` | `0.0.0.0` | HTTP/SSE 模式监听地址 |
 | `CN_SCRAPER_PORT` | `8000` | HTTP/SSE 模式监听端口 |
 | `CN_SCRAPER_PATH` | `/mcp` | HTTP/SSE MCP endpoint 路径 |
+| `TAOBAO_MIN_INTERVAL` | `2.0` | 淘宝 MTOP 请求最小间隔（秒），降低风控触发风险 |
+| `TAOBAO_CDP_PORT` | `9222` | 淘宝 `harvest_cookies` / `guided_login` 默认 CDP 调试端口 |
 
 > 远程 HTTP 模式会让 MCP 工具通过网络访问本机 Cookie/Profile 目录，请勿直接裸露公网端口。建议放在内网、VPN、防火墙白名单或带鉴权的反向代理后面。小红书、京东、抖音等依赖本地浏览器、住宅 IP 或人工验证码的平台，在远程服务器上的稳定性取决于服务器网络与图形环境。
 

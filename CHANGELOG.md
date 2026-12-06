@@ -7,6 +7,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### 修复
+
+- 淘宝 MTOP 请求在服务端通过 `Set-Cookie` 轮换 `_m_h5_tk` / `_m_h5_tk_enc` 等凭证后，原子回写至本地 Cookie 文件，同时保留其余已有字段、符号链接目标及文件属主。
+- `taobao_search` 与 `taobao_product` 进程内复用带串行锁保护的共享 `TaobaoEngine` 会话，按请求最小间隔串行发送，并在外部更新 Cookie 文件后自动重载。
+- 淘宝触发 `RGV587` / `FAIL_SYS_USER_VALIDATE` 风控时立即中止重试与页面回退，统一返回 `RATE_LIMITED` 错误；多域名同名 Cookie 冲突时优先按淘宝域名安全取值，避免 `CookieConflict`。
+- `harvest_cookies` / `guided_login` 保存 Cookie 时优先遵循平台自定义路径环境变量（如 `TAOBAO_COOKIES_FILE`），保持写入路径与引擎加载路径一致。
+
+### 新增
+
+- 支持 `TAOBAO_MIN_INTERVAL`（默认 `2.0` 秒，上限 `60.0` 秒）与 `TAOBAO_CDP_PORT`（默认 `9222`）环境变量配置。
+
 ### Planned
 
 - Encrypt cookie files at rest.

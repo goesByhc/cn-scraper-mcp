@@ -215,3 +215,30 @@ class TestGuidedLoginInvalidPlatform:
     def test_invalid_platform_raises(self):
         with pytest.raises(ValueError, match="Unsupported platform"):
             guided_login("google")
+
+
+class TestGuidedLoginPortOverride:
+    """TAOBAO_CDP_PORT overrides Taobao's default CDP login port."""
+
+    def test_taobao_guided_login_respects_cdp_port_env(self, monkeypatch):
+        monkeypatch.setenv("TAOBAO_CDP_PORT", "9333")
+        raw = _fake_raw_cookies("taobao", logged_in=True)
+
+        with patch("cn_scraper_mcp.cookie_harvest.GUIDED_LOGIN_POLL", 0.01):
+            with patch(
+                "cn_scraper_mcp.cookie_harvest.launch_chrome",
+                return_value=_mock_launch_success(),
+            ) as mock_launch:
+                with patch("cn_scraper_mcp.cookie_harvest.is_chrome_running", return_value=False):
+                    with patch("cn_scraper_mcp.cookie_harvest.close_browser"):
+                        with patch.object(
+                            CookieHarvester, "harvest_raw", return_value=raw
+                        ) as mock_hr:
+                            with patch.object(Path, "mkdir"):
+                                with patch("builtins.open"):
+                                    with patch.object(Path, "replace"):
+                                        result = guided_login("taobao", timeout=2)
+
+        assert result["status"] == "ok"
+        assert mock_launch.call_args[0][0] == 9333
+        mock_hr.assert_called_with("taobao", port=9333)

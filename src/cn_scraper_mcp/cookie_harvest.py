@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
-from cn_scraper_mcp.auth import AUTH_PROFILES, DEFAULT_COOKIE_DIR
+from cn_scraper_mcp.auth import AUTH_PROFILES, DEFAULT_COOKIE_DIR, CookieFileManager
 from cn_scraper_mcp.engines.cdp import CDPClient, close_browser, is_chrome_running, launch_chrome
 from cn_scraper_mcp.logging import get_logger
 
@@ -129,7 +130,7 @@ class CookieHarvester:
             }
 
         if port is None:
-            port = profile.login_port or DEFAULT_PORT
+            port = profile.resolve_login_port()
 
         domain = profile.cookie_domain
 
@@ -159,7 +160,7 @@ class CookieHarvester:
         except ValueError:
             return {}
         if port is None:
-            port = profile.login_port or DEFAULT_PORT
+            port = profile.resolve_login_port()
         domain = profile.cookie_domain
         return asyncio.run(self._harvest_raw(platform, port, domain))
 
@@ -232,9 +233,17 @@ class CookieHarvester:
                     ),
                 }
 
-        # Atomic save: write to temp file, then replace
-        COOKIE_DIR.mkdir(parents=True, exist_ok=True)
-        save_path = COOKIE_DIR / profile.cookie_filename
+        # Atomic save: write to temp file, then replace.
+        # Honor platform env var (e.g. TAOBAO_COOKIES_FILE) via CookieFileManager
+        # so guided_login/harvest writes match engine reload paths; preserve
+        # module-level COOKIE_DIR overrides used by tests.
+        if profile.env_var and os.environ.get(profile.env_var):
+            save_path = CookieFileManager(platform).resolve_path()
+        elif COOKIE_DIR != DEFAULT_COOKIE_DIR:
+            save_path = COOKIE_DIR / profile.cookie_filename
+        else:
+            save_path = CookieFileManager(platform).resolve_path()
+        save_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = save_path.with_suffix(".tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(cookie_dict, f, ensure_ascii=False, indent=2)
@@ -307,7 +316,7 @@ def guided_login(
     signal_cookies = list(profile.login_signal)
 
     if port is None:
-        port = profile.login_port or DEFAULT_PORT
+        port = profile.resolve_login_port()
 
     # ── 1. Launch Chrome ──────────────────────────────────
 

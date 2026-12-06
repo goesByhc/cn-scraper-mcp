@@ -141,6 +141,8 @@ Available environment variables:
 | `CN_SCRAPER_HOST` | `0.0.0.0` | Bind host for HTTP/SSE mode |
 | `CN_SCRAPER_PORT` | `8000` | Bind port for HTTP/SSE mode |
 | `CN_SCRAPER_PATH` | `/mcp` | MCP endpoint path for HTTP/SSE mode |
+| `TAOBAO_MIN_INTERVAL` | `2.0` | Minimum interval in seconds between Taobao MTOP requests |
+| `TAOBAO_CDP_PORT` | `9222` | Default CDP debug port for Taobao `harvest_cookies` / `guided_login` |
 
 > **Remote security note**: HTTP mode exposes MCP tools over the network and those tools may use mounted Cookie/Profile directories. Do not expose the port directly to the public internet. Prefer a private network, VPN, firewall allowlist, or authenticated reverse proxy. Platforms that rely on a local browser, residential IP, or manual captcha handling, such as Xiaohongshu, JD, and Douyin, may be less reliable on a remote server.
 

@@ -267,3 +267,53 @@ def test_httponly_cookies_harvested(tmp_path, monkeypatch):
     assert saved["_m_h5_tk"] == "tk_signal_for_harvest"
     assert saved["httponly_secret"] == "secret_value"
     assert saved["js_visible"] == "visible_value"
+
+
+# ── Tests: CDP port environment override ────────────────────────
+
+
+def test_harvest_taobao_respects_cdp_port_env(tmp_path, monkeypatch):
+    """TAOBAO_CDP_PORT overrides default port 9222 when port is not passed."""
+    monkeypatch.setattr("cn_scraper_mcp.cookie_harvest.COOKIE_DIR", tmp_path)
+    monkeypatch.setenv("TAOBAO_CDP_PORT", "9333")
+    seen_ports: list[int | None] = []
+
+    class RecordingCDPClient:
+        def __init__(self, port=None, timeout=None):
+            seen_ports.append(port)
+
+        async def connect(self, url_hint=None):
+            pass
+
+        async def close(self):
+            pass
+
+        async def get_all_cookies(self, domain=None):
+            return {"_m_h5_tk": "tk_val", "cookie2": "c2_val"}
+
+    with patch("cn_scraper_mcp.cookie_harvest.CDPClient", new=RecordingCDPClient):
+        harvester = CookieHarvester()
+        result = harvester.harvest("taobao")
+        raw = harvester.harvest_raw("taobao")
+        explicit = harvester.harvest("taobao", port=9444)
+
+    assert result["status"] == "ok"
+    assert raw["_m_h5_tk"] == "tk_val"
+    assert explicit["status"] == "ok"
+    assert seen_ports == [9333, 9333, 9444]
+
+
+def test_harvest_taobao_respects_cookies_file_env(tmp_path, monkeypatch):
+    """TAOBAO_COOKIES_FILE directs harvest saves to the exact path engines reload from."""
+    custom_file = tmp_path / "custom" / "my_taobao.json"
+    monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(custom_file))
+
+    with _mock_cdp_client({"_m_h5_tk": "tk_custom", "cookie2": "c2_custom"}):
+        result = CookieHarvester().harvest("taobao", port=9222)
+
+    assert result["status"] == "ok"
+    assert result["saved_to"] == str(custom_file.resolve())
+    assert json.loads(custom_file.read_text(encoding="utf-8")) == {
+        "_m_h5_tk": "tk_custom",
+        "cookie2": "c2_custom",
+    }

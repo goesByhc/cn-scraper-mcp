@@ -21,10 +21,15 @@ from __future__ import annotations
 
 import datetime
 import enum
+import hashlib
 import json
+import logging
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger("cn_scraper_mcp.auth")
 
 # ═══════════════════════════════════════════════════════════════
 # AuthProfile — per-platform authentication configuration
@@ -46,6 +51,7 @@ class AuthProfile:
         login_url:       Platform login page URL (used by guided_login).
         cookie_domain:   Cookie domain filter for CDP harvesting.
         login_port:      Default CDP port for this platform's login session.
+        port_env_var:    Optional environment variable overriding ``login_port``.
         login_signal:    Cookies that signal a successful login (for guided_login).
         is_profile:      True if this platform uses a Chrome profile dir, not JSON.
     """
@@ -57,8 +63,29 @@ class AuthProfile:
     login_url: str = ""
     cookie_domain: str = ""
     login_port: int = 9222
+    port_env_var: str = ""
     login_signal: tuple[str, ...] = ()
     is_profile: bool = False
+
+    def resolve_login_port(self) -> int:
+        """Resolve the CDP login port, honoring ``port_env_var`` when set."""
+        if self.port_env_var:
+            raw = os.environ.get(self.port_env_var, "").strip()
+            if raw:
+                try:
+                    port = int(raw)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{self.port_env_var} must be an integer between 1024 and 65535, "
+                        f"got {raw!r}"
+                    ) from exc
+                if not (1024 <= port <= 65535):
+                    raise ValueError(
+                        f"{self.port_env_var} must be an integer between 1024 and 65535, "
+                        f"got {port}"
+                    )
+                return port
+        return self.login_port
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -98,6 +125,7 @@ AUTH_PROFILES: dict[str, AuthProfile] = {
         login_url="https://login.taobao.com/member/login.jhtml",
         cookie_domain=".taobao.com",
         login_port=9222,
+        port_env_var="TAOBAO_CDP_PORT",
         login_signal=("_m_h5_tk",),
     ),
     "xiaohongshu": AuthProfile(
@@ -193,6 +221,23 @@ STALE_HOURS = 24
 # it does NOT verify that the remote platform still accepts the credentials.
 # See the ``verified`` field in check() output for remote verification status.
 DEFAULT_COOKIE_DIR: Path = Path.home() / ".cn-scraper-cookies"
+
+
+def read_file_signature(path: Path | str | None) -> tuple[int, int, bytes] | None:
+    """Return ``(st_mtime_ns, st_size, sha256_digest)`` for *path*, or ``None``.
+
+    Includes a content digest so same-size overwrites within a coarse
+    filesystem mtime tick are still detected.
+    """
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            digest = hashlib.sha256(fh.read()).digest()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, digest)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -419,6 +464,102 @@ class CookieFileManager:
         except (json.JSONDecodeError, OSError):
             return {}
 
+    def update_cookies(self, updates: dict[str, str]) -> bool:
+        """Atomically merge updated cookie pairs into the existing cookie JSON file.
+
+        Preserves all untouched keys in the existing flat-dict JSON file and writes
+        via a same-directory temporary file (mode ``0o600``) + ``os.replace``.
+        Never raises on missing files, malformed JSON, or read-only filesystems —
+        logs a warning (key names only, never values) and returns ``False``.
+
+        Returns:
+            ``True`` if the cookie file was updated on disk, ``False`` otherwise.
+        """
+        clean_updates = {
+            k: v
+            for k, v in updates.items()
+            if isinstance(k, str) and k and isinstance(v, str) and v
+        }
+        if not clean_updates:
+            return False
+
+        raw_path = self.resolve_path()
+        if not raw_path.exists():
+            logger.debug(
+                "Skipping cookie persistence for %s: cookie file does not exist",
+                self.platform,
+            )
+            return False
+
+        try:
+            target_path = raw_path.resolve()
+            orig_stat = target_path.stat()
+            with open(target_path, encoding="utf-8") as fh:
+                existing = json.load(fh)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning(
+                "Failed to read cookie file for %s before update: %s",
+                self.platform,
+                type(exc).__name__,
+            )
+            return False
+
+        if not isinstance(existing, dict):
+            logger.warning(
+                "Skipping cookie persistence for %s: JSON root is not an object",
+                self.platform,
+            )
+            return False
+
+        changed_keys = sorted(k for k, v in clean_updates.items() if existing.get(k) != v)
+        if not changed_keys:
+            return False
+
+        merged = {**existing, **clean_updates}
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target_path.parent,
+                prefix=f".{target_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_fh:
+                tmp_path = tmp_fh.name
+                os.chmod(tmp_path, 0o600)
+                if hasattr(os, "chown"):
+                    try:
+                        os.chown(tmp_path, orig_stat.st_uid, orig_stat.st_gid)
+                    except OSError:
+                        pass
+                json.dump(merged, tmp_fh, ensure_ascii=False, indent=2)
+                tmp_fh.flush()
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+        except OSError as exc:
+            logger.warning(
+                "Failed to persist updated cookies for %s (keys=%s): %s",
+                self.platform,
+                changed_keys,
+                type(exc).__name__,
+            )
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        logger.info(
+            "Persisted %d rotated cookie(s) for %s: names=%s",
+            len(changed_keys),
+            self.platform,
+            changed_keys,
+        )
+        return True
+
     @property
     def data(self) -> dict | None:
         """Cookie dict (None if file doesn't exist or isn't opened via context manager).
@@ -528,6 +669,7 @@ __all__ = [
     # Managers
     "CookieFileManager",
     "check_all_cookies",
+    "read_file_signature",
     # Constants
     "STALE_HOURS",
     "DEFAULT_COOKIE_DIR",
