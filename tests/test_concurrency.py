@@ -204,9 +204,9 @@ def test_http_engines_no_cdp_lock_needed():
     from cn_scraper_mcp.engines.taobao import TaobaoEngine
 
     fake_curl_cffi = MagicMock()
-    with patch.object(CookieFileManager, "load", return_value={
+    with patch.object(CookieFileManager, "load_with_signature", return_value=({
         "_m_h5_tk": "abc", "cookie2": "123", "_tb_token_": "xyz"
-    }), patch.dict("sys.modules", {"curl_cffi": fake_curl_cffi}):
+    }, None)), patch.dict("sys.modules", {"curl_cffi": fake_curl_cffi}):
         engine = TaobaoEngine(cookies_path="/fake/path.json")
         assert not hasattr(engine, "port")
 

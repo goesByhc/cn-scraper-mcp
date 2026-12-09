@@ -795,6 +795,14 @@ class TestCookieFileManagerUpdateCookies:
 # credential_file_lock — cross-thread/cross-process serialization
 # ═══════════════════════════════════════════════════════════════
 
+def _hold_credential_lock_in_child(path: str, entered, release) -> None:
+    """Child-process body: take the lock, write newer cookies, hold it."""
+    with credential_file_lock(path):
+        write_private_json(path, {"_m_h5_tk": "child_9000", "cookie2": "child_c2"})
+        entered.set()
+        release.wait(60)
+
+
 class TestCredentialFileLock:
     """One writer at a time per credential path."""
 
@@ -839,6 +847,59 @@ class TestCredentialFileLock:
             lock_file = tmp_path / "taobao.json.lock"
             assert lock_file.exists()
             assert stat_module.S_IMODE(lock_file.stat().st_mode) == 0o600
+
+    def test_cross_process_lock_blocks_parent_writeback(self, tmp_path):
+        """A lock held by another process blocks, then stales, the parent write."""
+        import multiprocessing
+
+        target = tmp_path / "taobao.json"
+        target.write_text(
+            json.dumps({"_m_h5_tk": "old_account_1000", "cookie2": "old_c2"}),
+            encoding="utf-8",
+        )
+        mgr = CookieFileManager("taobao", cookies_path=str(target))
+        sig_before = read_file_signature(target)
+
+        ctx = multiprocessing.get_context("spawn")
+        entered = ctx.Event()
+        release = ctx.Event()
+        child = ctx.Process(
+            target=_hold_credential_lock_in_child,
+            args=(str(target), entered, release),
+            daemon=True,
+        )
+        done = threading.Event()
+        results: dict = {}
+
+        def parent_write():
+            results["result"] = mgr.update_cookies(
+                {"_m_h5_tk": "parent_rotated_2000"}, expected_sig=sig_before
+            )
+            done.set()
+
+        writer = threading.Thread(target=parent_write)
+        child.start()
+        try:
+            assert entered.wait(60), "child never acquired the credential lock"
+            writer.start()
+            # The child still owns the OS lock: the parent write must wait.
+            assert not done.wait(0.5), "parent write bypassed the cross-process lock"
+        finally:
+            release.set()
+            child.join(60)
+            if child.is_alive():
+                child.terminate()
+                child.join(10)
+
+        assert child.exitcode == 0
+        assert done.wait(20), "parent write never completed after the lock was freed"
+        writer.join(20)
+        assert results["result"].updated is False
+        assert results["result"].stale is True
+        assert json.loads(target.read_text(encoding="utf-8")) == {
+            "_m_h5_tk": "child_9000",
+            "cookie2": "child_c2",
+        }
 
 
 class TestSignatureCheckedWriteback:

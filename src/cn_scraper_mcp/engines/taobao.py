@@ -90,8 +90,7 @@ class TaobaoEngine:
 
         self._cookie_mgr = CookieFileManager("taobao", cookies_path=cookies_path)
         self.cookies_path = self._cookie_mgr.resolve_path()
-        self._cookies_file_sig = read_file_signature(self.cookies_path)
-        self.cookies = self._cookie_mgr.load()
+        self.cookies, self._cookies_file_sig = self._cookie_mgr.load_with_signature()
 
         if not self.cookies:
             raise FileNotFoundError(

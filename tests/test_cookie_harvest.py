@@ -343,4 +343,74 @@ def test_harvest_replaces_credential_file_with_0600_under_umask_022(tmp_path, mo
     assert result["status"] == "ok"
     mode = stat_module.S_IMODE(save_path.stat().st_mode)
     assert mode == 0o600
-    assert [p.name for p in tmp_path.iterdir()] == ["taobao.json"]
+    # The credential lock creates a sidecar <name>.lock file; it is private too.
+    lock_file = save_path.with_name(f"{save_path.name}.lock")
+    assert stat_module.S_IMODE(lock_file.stat().st_mode) == 0o600
+    saved_files = sorted(
+        p.name for p in tmp_path.iterdir() if not p.name.endswith(".lock")
+    )
+    assert saved_files == ["taobao.json"]
+
+def test_relogin_harvest_save_waits_for_inflight_engine_writeback(tmp_path, monkeypatch):
+    """R2: a harvest save cannot interleave with an engine's locked writeback.
+
+    The engine's ``update_cookies`` pauses inside ``write_private_json`` while
+    holding the credential lock.  The harvester must block on that same lock,
+    and its fresh re-login cookies must be the file left on disk.
+    """
+    import threading
+
+    from cn_scraper_mcp.auth import write_private_json
+    from cn_scraper_mcp.engines.taobao import TaobaoEngine
+
+    monkeypatch.setattr("cn_scraper_mcp.cookie_harvest.COOKIE_DIR", tmp_path)
+    monkeypatch.delenv("TAOBAO_COOKIES_FILE", raising=False)
+    cookie_file = tmp_path / "taobao.json"
+    cookie_file.write_text(
+        json.dumps({"_m_h5_tk": "old_account_1000", "cookie2": "old_c2"}),
+        encoding="utf-8",
+    )
+    eng = TaobaoEngine(cookies_path=str(cookie_file))
+    eng.session.cookies.set("_m_h5_tk", "old_rotated_2000", domain=".taobao.com")
+
+    real_write = write_private_json
+    write_started = threading.Event()
+    allow_write = threading.Event()
+
+    def paused_write(path, data):
+        write_started.set()
+        assert allow_write.wait(10), "engine writeback was never released"
+        return real_write(path, data)
+
+    # Only the auth module's reference is paused; the harvester keeps its own
+    # direct reference to the real writer.
+    monkeypatch.setattr("cn_scraper_mcp.auth.write_private_json", paused_write)
+
+    harvest_done = threading.Event()
+    harvest_result: dict = {}
+    new_login = {"_m_h5_tk": "new_login_9000", "cookie2": "new_c2"}
+
+    def harvest():
+        harvest_result["value"] = CookieHarvester()._save_cookies(
+            "taobao", dict(new_login), AUTH_PROFILES["taobao"]
+        )
+        harvest_done.set()
+
+    engine_thread = threading.Thread(target=eng._persist_rotated_cookies)
+    harvest_thread = threading.Thread(target=harvest)
+    try:
+        engine_thread.start()
+        assert write_started.wait(10), "engine never reached the locked write"
+        harvest_thread.start()
+        # While the engine owns the credential lock the harvest must wait.
+        assert not harvest_done.wait(0.3), "harvest save did not wait for the lock"
+    finally:
+        allow_write.set()
+        engine_thread.join(10)
+        harvest_thread.join(10)
+
+    assert not engine_thread.is_alive()
+    assert not harvest_thread.is_alive()
+    assert harvest_result["value"]["status"] == "ok"
+    # The re-login save ran last, so its cookies are the ones kept.
+    assert json.loads(cookie_file.read_text(encoding="utf-8")) == new_login
