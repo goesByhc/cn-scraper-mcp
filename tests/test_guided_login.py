@@ -5,15 +5,35 @@ ALL mocks — no real browser, no Chrome, no filesystem side effects.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from cn_scraper_mcp import cookie_harvest
 from cn_scraper_mcp.cookie_harvest import (
     CookieHarvester,
     CookieHarvestError,
     guided_login,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cookie_files(tmp_path, monkeypatch):
+    """Never touch the real ``~/.cn-scraper-cookies`` directory.
+
+    ``guided_login`` acquires the cross-process credential lock before writing,
+    which would otherwise create its directory and ``.lock`` file in the real
+    home directory.
+    """
+    monkeypatch.setattr(cookie_harvest, "COOKIE_DIR", tmp_path)
+
+    @contextmanager
+    def fake_lock(path):
+        yield path
+
+    monkeypatch.setattr(cookie_harvest, "credential_file_lock", fake_lock)
+
 
 # ── Helpers ─────────────────────────────────────────────────────
 

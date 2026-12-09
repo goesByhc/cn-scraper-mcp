@@ -153,25 +153,36 @@ _taobao_engine: Any = None
 
 
 def _get_taobao_engine():
-    """Return a cached TaobaoEngine, recreating it when the cookie file changes on disk."""
+    """Return the cached TaobaoEngine, creating one only when none fits the path.
+
+    The engine reloads the cookie file itself (``_reload_cookies_if_stale``)
+    before every request, so a re-login must never recreate it.  Comparing file
+    signatures here would do exactly that: between the engine's own locked
+    ``os.replace`` and its signature update there is a window where the on-disk
+    signature differs, and a second engine would then send concurrently with the
+    old one using its own request lock and rate-limit bucket (ignoring the
+    minimum interval).  Only a different resolved cookie path (e.g.
+    ``TAOBAO_COOKIES_FILE`` changed) needs a new engine — and it inherits the
+    previous rate-limit bucket so the interval still holds across the swap.
+    """
     global _taobao_engine
-    from cn_scraper_mcp.auth import CookieFileManager, read_file_signature
+    from cn_scraper_mcp.auth import CookieFileManager
     from cn_scraper_mcp.engines.taobao import TaobaoEngine
 
     expected_path = CookieFileManager("taobao").resolve_path()
 
     with _taobao_engine_lock:
-        current_sig = read_file_signature(expected_path)
-        if (
-            _taobao_engine is not None
-            and _taobao_engine.cookies_path == expected_path
-            and current_sig is not None
-            and _taobao_engine.cookies_file_sig == current_sig
-        ):
-            return _taobao_engine
+        previous = _taobao_engine
+        if previous is not None and previous.cookies_path == expected_path:
+            return previous
 
         _taobao_engine = None
         engine = TaobaoEngine()
+        if previous is not None:
+            previous_http = getattr(previous, "http", None)
+            engine_http = getattr(engine, "http", None)
+            if previous_http is not None and engine_http is not None:
+                engine_http.inherit_rate_limit_state(previous_http)
         _taobao_engine = engine
         return engine
 

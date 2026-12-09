@@ -331,11 +331,9 @@ def _acquire_file_lock(fd: int) -> None:
     if os.name == "nt":
         import msvcrt
 
-        if os.fstat(fd).st_size == 0:
-            # msvcrt may lock a byte range past EOF, so no zero-byte write is
-            # needed here — writing through a locked/zero-length region can
-            # fail with PermissionError.  Just lock the first byte.
-            os.lseek(fd, 0, os.SEEK_SET)
+        # msvcrt may lock a byte range past EOF, so no zero-byte write is
+        # needed here — writing through a locked/zero-length region can fail
+        # with PermissionError.  The loop below locks the first byte.
         deadline = time.monotonic() + _LOCK_RETRY_TIMEOUT
         while True:
             os.lseek(fd, 0, os.SEEK_SET)
@@ -393,7 +391,7 @@ def credential_file_lock(path: Path | str) -> Iterator[Path]:
         except PermissionError as exc:
             raise PermissionError(
                 f"Cannot open credential lock file {lock_path}: permission "
-                f"denied ({exc}). The lock file must be owned by the current "
+                f"denied ({exc.strerror}). The lock file must be owned by the current "
                 "user with mode 0o600 — check its owner/permissions "
                 "(e.g. `ls -l`, `chown`) and remove it if it is stale."
             ) from exc

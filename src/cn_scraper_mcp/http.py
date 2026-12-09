@@ -365,6 +365,19 @@ class HttpClient:
         if host:
             self._rate_limit(host)
 
+    def inherit_rate_limit_state(self, other: HttpClient) -> None:
+        """Copy *other*'s last-send times so a replacement keeps the interval.
+
+        Used when an engine client is rebuilt (e.g. the cookie path changed) but
+        the new client must not send immediately after the old one's request.
+        """
+        if other is self:
+            return
+        with other._rate_limit_lock:
+            state = dict(other._last_request_time)
+        with self._rate_limit_lock:
+            self._last_request_time.update(state)
+
     def _bucket(self, host: str) -> str:
         """Return the rate-limit bucket name for *host*."""
         key = self.rate_limit_key

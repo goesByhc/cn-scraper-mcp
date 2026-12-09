@@ -879,7 +879,7 @@ class TestTaobaoRiskControlAndInterval:
 
 
 class TestTaobaoServerCaching:
-    """server.py caches TaobaoEngine and reloads on external cookie-file updates."""
+    """server.py caches TaobaoEngine; the engine itself reloads rotated cookies."""
 
     @pytest.fixture(autouse=True)
     def _reset_cache(self):
@@ -887,7 +887,7 @@ class TestTaobaoServerCaching:
         yield
         server._taobao_engine = None
 
-    def test_reuses_engine_and_reloads_only_on_external_file_change(self, tmp_path, monkeypatch):
+    def test_reuses_engine_and_reloads_on_external_file_change(self, tmp_path, monkeypatch):
         cookie_file = tmp_path / "taobao.json"
         cookie_file.write_text(
             json.dumps(
@@ -917,7 +917,8 @@ class TestTaobaoServerCaching:
         assert len(res["items"]) == 1
         assert server._get_taobao_engine() is eng1
 
-        # External same-size overwrite with identical mtime MUST still reload engine
+        # External same-size overwrite with identical mtime must be picked up by
+        # the cached engine's own reload, without rebuilding it.
         prev_stat = os.stat(cookie_file)
         tmp_external = tmp_path / "taobao.tmp"
         tmp_external.write_text(
@@ -937,8 +938,167 @@ class TestTaobaoServerCaching:
         os.utime(cookie_file, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns))
 
         eng3 = server._get_taobao_engine()
-        assert eng3 is not eng1
-        assert eng3.cookies["_m_h5_tk"] == "tk_rotated_9"
+        assert eng3 is eng1
+
+        tokens = []
+
+        def recording_get_json(url, **kwargs):
+            tokens.append(eng1._get_cookie("_m_h5_tk"))
+            return (200, _normal_search_ret())
+
+        eng1.http.get_json = Mock(side_effect=recording_get_json)
+        res = server.taobao_search("华为mate70", limit=1)
+        assert len(res["items"]) == 1
+        assert tokens == ["tk_rotated_9"]
+
+    def test_engine_reused_when_probed_during_own_writeback(self, tmp_path, monkeypatch):
+        """A concurrent engine lookup inside the writeback window keeps the engine.
+
+        The engine's locked ``os.replace`` has already changed the on-disk file
+        while its own signature update has not happened yet.  Rebuilding the
+        engine there would start a second HttpClient/request lock that sends
+        concurrently with the old one, ignoring the minimum interval.
+        """
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps(
+                {
+                    "_m_h5_tk": "tk_initial_1",
+                    "_m_h5_tk_enc": "enc_1",
+                    "_tb_token_": "tb_1",
+                    "cookie2": "c2_1",
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(cookie_file))
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+
+        eng = server._get_taobao_engine()
+        probed = []
+        real_replace = os.replace
+
+        def replace_then_probe(src, dst, *args, **kwargs):
+            real_replace(src, dst, *args, **kwargs)
+            probed.append(server._get_taobao_engine())
+
+        monkeypatch.setattr("cn_scraper_mcp.auth.os.replace", replace_then_probe)
+
+        eng.session.cookies.set("_m_h5_tk", "tk_self_rotated_2", domain=".taobao.com")
+        eng._persist_rotated_cookies()
+
+        assert probed == [eng]
+        assert server._get_taobao_engine() is eng
+        persisted = json.loads(cookie_file.read_text(encoding="utf-8"))
+        assert persisted["_m_h5_tk"] == "tk_self_rotated_2"
+        assert eng.cookies_file_sig == read_file_signature(cookie_file)
+
+    def test_relogin_reuses_engine_uses_new_cookies_and_keeps_interval(
+        self, tmp_path, monkeypatch
+    ):
+        """After a re-login the same engine is reused, with spacing preserved."""
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps(
+                {
+                    "_m_h5_tk": "tk_initial_1",
+                    "_m_h5_tk_enc": "enc_1",
+                    "_tb_token_": "tb_1",
+                    "cookie2": "c2_1",
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(cookie_file))
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "1.0")
+
+        eng = server._get_taobao_engine()
+        sends: list[tuple[float, str]] = []
+
+        def fake_request(method, url, **kwargs):
+            sends.append((time.monotonic(), eng._get_cookie("_m_h5_tk")))
+            return MagicMock(
+                status_code=200,
+                text=json.dumps(_normal_search_ret()),
+                headers={"Content-Type": "application/json"},
+            )
+
+        eng.session.request = Mock(side_effect=fake_request)
+
+        clock = {"now": 1000.0}
+
+        def fake_sleep(seconds):
+            clock["now"] += seconds
+
+        with patch("time.sleep", side_effect=fake_sleep), patch(
+            "time.monotonic", side_effect=lambda: clock["now"]
+        ):
+            first = eng.search("华为mate70", limit=1)
+
+            # Re-login for another account replaces the cookie file.
+            replacement = tmp_path / "taobao.relogin.json"
+            replacement.write_text(
+                json.dumps(
+                    {
+                        "_m_h5_tk": "tk_new_2",
+                        "_m_h5_tk_enc": "enc_2",
+                        "_tb_token_": "tb_2",
+                        "cookie2": "c2_2",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.replace(replacement, cookie_file)
+
+            eng_after = server._get_taobao_engine()
+            assert eng_after is eng
+            second = eng_after.search("华为mate70", limit=1)
+
+        assert len(first["items"]) == 1
+        assert len(second["items"]) == 1
+        assert [token for _ts, token in sends] == ["tk_initial_1", "tk_new_2"]
+        gap = sends[1][0] - sends[0][0]
+        assert gap >= 1.0, f"post-relogin request gap {gap:.3f}s < 1.0s"
+
+    def test_new_engine_when_cookie_path_changes_keeps_rate_limit_state(
+        self, tmp_path, monkeypatch
+    ):
+        file_a = tmp_path / "a.json"
+        file_b = tmp_path / "b.json"
+        for path, token in ((file_a, "tk_a"), (file_b, "tk_b")):
+            path.write_text(
+                json.dumps({"_m_h5_tk": token, "_tb_token_": "tb", "cookie2": "c2"}),
+                encoding="utf-8",
+            )
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "2.0")
+
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(file_a))
+        eng_a = server._get_taobao_engine()
+        eng_a.http._last_request_time["taobao"] = 123.0
+
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(file_b))
+        eng_b = server._get_taobao_engine()
+
+        assert eng_b is not eng_a
+        assert eng_b.cookies["_m_h5_tk"] == "tk_b"
+        assert eng_b.http._last_request_time.get("taobao") == 123.0
+
+    def test_engine_created_when_cookie_file_appears_later(self, tmp_path, monkeypatch):
+        cookie_file = tmp_path / "taobao.json"
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(cookie_file))
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+
+        missing = server.taobao_search("华为mate70", limit=1)
+        assert missing["ok"] is False
+        assert missing["error"]["code"] == "COOKIE_MISSING"
+        assert server._taobao_engine is None
+
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_1", "_tb_token_": "tb", "cookie2": "c2"}),
+            encoding="utf-8",
+        )
+        eng = server._get_taobao_engine()
+        assert eng.cookies["_m_h5_tk"] == "tk_1"
 
     def test_server_maps_risk_control_to_rate_limited_error(self, tmp_path, monkeypatch):
         cookie_file = tmp_path / "taobao.json"

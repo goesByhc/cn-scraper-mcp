@@ -28,6 +28,27 @@ def _fake_sleep_clock():
          patch("time.monotonic", side_effect=lambda: clock["now"]):
         yield sleeps
 
+
+@contextmanager
+def _late_first_sleep_clock(late_by: float = 0.5):
+    """Fake clock whose first sleep wakes up *late_by* seconds too late.
+
+    Models a scheduler delay: the slot must be claimed at the real wake-up
+    time, otherwise the following request is sent too early.
+    """
+    clock = {"now": 1000.0}
+    state = {"late_pending": True}
+
+    def fake_sleep(seconds):
+        clock["now"] += seconds
+        if state["late_pending"]:
+            state["late_pending"] = False
+            clock["now"] += late_by
+
+    with patch("time.sleep", side_effect=fake_sleep), \
+         patch("time.monotonic", side_effect=lambda: clock["now"]):
+        yield clock
+
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 def _mock_response(status=200, body="", content_type="application/json"):
@@ -488,6 +509,54 @@ class TestRateLimiting:
         assert len(start_times) == 2
         gap = start_times[1] - start_times[0]
         assert gap >= min_interval - 0.03, f"retry gap {gap:.3f}s < {min_interval}s"
+
+    def test_late_wakeup_claims_slot_at_real_send_time(self):
+        """A late wake-up must push later requests back, not be hidden by the reservation.
+
+        Reserving ``last + interval`` instead of recording the actual wake-up
+        time yields gaps of [1.5, 0.5] here and must fail.
+        """
+        interval = 1.0
+        client = HttpClient(max_retries=0, rate_limit_interval=interval)
+        send_times: list[float] = []
+
+        with _late_first_sleep_clock(late_by=0.5) as clock:
+            for _ in range(3):
+                client.rate_limit("https://h5api.m.taobao.com/h5/test")
+                send_times.append(clock["now"])
+
+        gaps = [b - a for a, b in zip(send_times, send_times[1:])]
+        assert len(gaps) == 2
+        assert all(gap >= interval for gap in gaps), f"gaps too small: {gaps}"
+
+    def test_503_retry_respects_interval_when_backoff_is_larger(self):
+        """Retry spacing must be at least max(backoff, rate-limit interval)."""
+        interval = 2.0
+        client = HttpClient(
+            max_retries=1, backoff_base=1.0, rate_limit_interval=interval
+        )
+        start_times: list[float] = []
+
+        def fake_request(method, url, **kwargs):
+            start_times.append(time.monotonic())
+            return MagicMock(
+                status_code=503,
+                text="service unavailable",
+                headers={"Content-Type": "text/plain"},
+            )
+
+        session = MagicMock()
+        session.request.side_effect = fake_request
+
+        with _fake_sleep_clock():
+            status, _ = client.get_json(
+                "https://h5api.m.taobao.com/h5/test", session=session
+            )
+
+        assert status == 503
+        assert len(start_times) == 2
+        gap = start_times[1] - start_times[0]
+        assert gap >= interval, f"retry gap {gap:.3f}s < {interval}s"
 
 
 # ── session parameter (curl_cffi / custom) ─────────────────────────────────
