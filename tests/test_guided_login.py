@@ -5,16 +5,35 @@ ALL mocks — no real browser, no Chrome, no filesystem side effects.
 
 from __future__ import annotations
 
-from pathlib import Path
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from cn_scraper_mcp import cookie_harvest
 from cn_scraper_mcp.cookie_harvest import (
     CookieHarvester,
     CookieHarvestError,
     guided_login,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cookie_files(tmp_path, monkeypatch):
+    """Never touch the real ``~/.cn-scraper-cookies`` directory.
+
+    ``guided_login`` acquires the cross-process credential lock before writing,
+    which would otherwise create its directory and ``.lock`` file in the real
+    home directory.
+    """
+    monkeypatch.setattr(cookie_harvest, "COOKIE_DIR", tmp_path)
+
+    @contextmanager
+    def fake_lock(path):
+        yield path
+
+    monkeypatch.setattr(cookie_harvest, "credential_file_lock", fake_lock)
+
 
 # ── Helpers ─────────────────────────────────────────────────────
 
@@ -61,15 +80,17 @@ class TestGuidedLoginSuccess:
             with patch("cn_scraper_mcp.cookie_harvest.is_chrome_running", return_value=False):
                 with patch("cn_scraper_mcp.cookie_harvest.close_browser"):
                     with patch.object(CookieHarvester, "harvest_raw", return_value=raw):
-                        with patch.object(Path, "mkdir"):
-                            with patch("builtins.open") as mock_open:
-                                with patch.object(Path, "replace"):
-                                    result = guided_login("taobao", port=9222, timeout=2)
+                        with patch(
+                            "cn_scraper_mcp.cookie_harvest.write_private_json",
+                            side_effect=lambda path, data: path,
+                        ) as mock_write:
+                            result = guided_login("taobao", port=9222, timeout=2)
 
         assert result["status"] == "ok"
         assert result["method"] == "guided_login"
         assert result["count"] == 3
-        mock_open.assert_called_once()
+        mock_write.assert_called_once()
+        assert mock_write.call_args.args[1] == raw
 
     def test_weibo_login_detected(self):
         """Weibo login: SUB present -> success."""
@@ -79,10 +100,11 @@ class TestGuidedLoginSuccess:
             with patch("cn_scraper_mcp.cookie_harvest.is_chrome_running", return_value=False):
                 with patch("cn_scraper_mcp.cookie_harvest.close_browser"):
                     with patch.object(CookieHarvester, "harvest_raw", return_value=raw):
-                        with patch.object(Path, "mkdir"):
-                            with patch("builtins.open"):
-                                with patch.object(Path, "replace"):
-                                    result = guided_login("weibo", port=9222, timeout=2)
+                        with patch(
+                            "cn_scraper_mcp.cookie_harvest.write_private_json",
+                            side_effect=lambda path, data: path,
+                        ):
+                            result = guided_login("weibo", port=9222, timeout=2)
 
         assert result["status"] == "ok"
         assert result["count"] == 2
@@ -215,3 +237,31 @@ class TestGuidedLoginInvalidPlatform:
     def test_invalid_platform_raises(self):
         with pytest.raises(ValueError, match="Unsupported platform"):
             guided_login("google")
+
+
+class TestGuidedLoginPortOverride:
+    """TAOBAO_CDP_PORT overrides Taobao's default CDP login port."""
+
+    def test_taobao_guided_login_respects_cdp_port_env(self, monkeypatch):
+        monkeypatch.setenv("TAOBAO_CDP_PORT", "9333")
+        raw = _fake_raw_cookies("taobao", logged_in=True)
+
+        with patch("cn_scraper_mcp.cookie_harvest.GUIDED_LOGIN_POLL", 0.01):
+            with patch(
+                "cn_scraper_mcp.cookie_harvest.launch_chrome",
+                return_value=_mock_launch_success(),
+            ) as mock_launch:
+                with patch("cn_scraper_mcp.cookie_harvest.is_chrome_running", return_value=False):
+                    with patch("cn_scraper_mcp.cookie_harvest.close_browser"):
+                        with patch.object(
+                            CookieHarvester, "harvest_raw", return_value=raw
+                        ) as mock_hr:
+                            with patch(
+                                "cn_scraper_mcp.cookie_harvest.write_private_json",
+                                side_effect=lambda path, data: path,
+                            ):
+                                result = guided_login("taobao", timeout=2)
+
+        assert result["status"] == "ok"
+        assert mock_launch.call_args[0][0] == 9333
+        mock_hr.assert_called_with("taobao", port=9333)

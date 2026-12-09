@@ -7,6 +7,9 @@ NEVER asserts on cookie VALUES — only field names and metadata.
 import dataclasses
 import datetime
 import json
+import logging
+import os
+import threading
 from pathlib import Path
 from unittest.mock import mock_open, patch
 
@@ -20,6 +23,9 @@ from cn_scraper_mcp.auth import (
     CredentialCacheState,
     _check_jd_profile,
     check_all_cookies,
+    credential_file_lock,
+    read_file_signature,
+    write_private_json,
 )
 
 # ═══════════════════════════════════════════════════════════════
@@ -596,3 +602,425 @@ class TestCookieFileManagerLoad:
             mgr = CookieFileManager("taobao", cookies_path="/fake/taobao.json")
             result = mgr.load()
             assert result == {}
+
+
+# ═══════════════════════════════════════════════════════════════
+# CookieFileManager.update_cookies() — atomic persistence
+# ═══════════════════════════════════════════════════════════════
+
+class TestCookieFileManagerUpdateCookies:
+    """Atomic cookie merge preserving existing keys and failing silently on I/O errors."""
+
+    def test_update_cookies_merges_atomically_and_preserves_keys(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        original = {
+            "_m_h5_tk": "old_token_111",
+            "_m_h5_tk_enc": "old_enc_111",
+            "cookie2": "keep_cookie2",
+            "_tb_token_": "keep_tb_token",
+            "cna": "keep_cna",
+        }
+        cookie_file.write_text(json.dumps(original), encoding="utf-8")
+
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+        chmod_calls: list[tuple[str, int]] = []
+        real_chmod = os.chmod
+
+        def _track_chmod(path, mode):
+            chmod_calls.append((str(path), mode))
+            return real_chmod(path, mode)
+
+        with patch("cn_scraper_mcp.auth.os.chmod", side_effect=_track_chmod):
+            result = mgr.update_cookies(
+                {"_m_h5_tk": "rotated_token_222", "_m_h5_tk_enc": "rotated_enc_222"}
+            )
+
+        assert result.updated is True
+        assert any(mode == 0o600 for _, mode in chmod_calls)
+        saved = json.loads(cookie_file.read_text(encoding="utf-8"))
+        assert saved == {
+            "_m_h5_tk": "rotated_token_222",
+            "_m_h5_tk_enc": "rotated_enc_222",
+            "cookie2": "keep_cookie2",
+            "_tb_token_": "keep_tb_token",
+            "cna": "keep_cna",
+        }
+        # No leftover temporary files in cookie directory (the sidecar
+        # ``.lock`` file is intentionally kept).
+        assert set(p.name for p in tmp_path.iterdir()) == {
+            "taobao.json",
+            "taobao.json.lock",
+        }
+
+    def test_update_cookies_noop_when_values_unchanged(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "same_token"}), encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        with patch("cn_scraper_mcp.auth.os.replace") as mock_replace:
+            result = mgr.update_cookies({"_m_h5_tk": "same_token"})
+
+        assert result.updated is False
+        assert result.reason == "noop"
+        mock_replace.assert_not_called()
+
+    def test_update_cookies_missing_file_returns_false_silently(self, tmp_path):
+        missing_file = tmp_path / "missing.json"
+        mgr = CookieFileManager("taobao", cookies_path=str(missing_file))
+
+        assert mgr.update_cookies({"_m_h5_tk": "new_token"}).updated is False
+        assert not missing_file.exists()
+
+    def test_update_cookies_readonly_oserror_returns_false_and_cleans_tmp(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_token"}), encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        with patch("cn_scraper_mcp.auth.os.replace", side_effect=PermissionError("read-only")):
+            result = mgr.update_cookies({"_m_h5_tk": "new_token"})
+
+        assert result.updated is False
+        assert result.reason == "error"
+        assert json.loads(cookie_file.read_text(encoding="utf-8")) == {"_m_h5_tk": "old_token"}
+        assert set(p.name for p in tmp_path.iterdir()) == {
+            "taobao.json",
+            "taobao.json.lock",
+        }
+
+    def test_update_cookies_non_dict_json_returns_false_silently(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text("[]", encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        assert mgr.update_cookies({"_m_h5_tk": "new_token"}).updated is False
+        assert cookie_file.read_text(encoding="utf-8") == "[]"
+
+    def test_update_cookies_never_logs_cookie_values(self, tmp_path, caplog):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_secret_val"}), encoding="utf-8")
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+
+        with caplog.at_level(logging.DEBUG, logger="cn_scraper_mcp.auth"):
+            assert mgr.update_cookies({"_m_h5_tk": "new_secret_val"}).updated is True
+
+        assert "new_secret_val" not in caplog.text
+        assert "old_secret_val" not in caplog.text
+        assert "_m_h5_tk" in caplog.text
+
+    def test_update_cookies_preserves_default_path_symlink(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("TAOBAO_COOKIES_FILE", raising=False)
+        real_dir = tmp_path / "real"
+        link_dir = tmp_path / "default_cookies"
+        real_dir.mkdir()
+        link_dir.mkdir()
+
+        target_file = real_dir / "taobao.json"
+        target_file.write_text(
+            json.dumps({"_m_h5_tk": "old_tk", "cookie2": "keep_c2"}),
+            encoding="utf-8",
+        )
+        symlink_file = link_dir / "taobao.json"
+        try:
+            symlink_file.symlink_to(target_file)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlink creation not permitted on this platform: {exc}")
+        monkeypatch.setattr("cn_scraper_mcp.auth.DEFAULT_COOKIE_DIR", link_dir)
+
+        mgr = CookieFileManager("taobao")
+        assert mgr.update_cookies({"_m_h5_tk": "rotated_tk"}).updated is True
+        assert symlink_file.is_symlink() is True
+        assert json.loads(target_file.read_text(encoding="utf-8")) == {
+            "_m_h5_tk": "rotated_tk",
+            "cookie2": "keep_c2",
+        }
+        assert set(p.name for p in real_dir.iterdir()) == {
+            "taobao.json",
+            "taobao.json.lock",
+        }
+        assert [p.name for p in link_dir.iterdir()] == ["taobao.json"]
+
+    def test_update_cookies_preserves_posix_uid_gid_on_tmp_file(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_tk"}), encoding="utf-8")
+        resolved_target = cookie_file.resolve()
+
+        chown_calls: list[tuple[str, int, int]] = []
+
+        def fake_chown(path, uid, gid):
+            chown_calls.append((str(path), uid, gid))
+
+        real_stat = Path.stat
+
+        def fake_stat(self, *args, **kwargs):
+            st = real_stat(self, *args, **kwargs)
+            if self == resolved_target:
+                return SimpleNamespace(st_uid=1000, st_gid=1001, st_mtime_ns=st.st_mtime_ns)
+            return st
+
+        monkeypatch.setattr("cn_scraper_mcp.auth.os.chown", fake_chown, raising=False)
+        monkeypatch.setattr(Path, "stat", fake_stat)
+
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+        assert mgr.update_cookies({"_m_h5_tk": "new_tk"}).updated is True
+        assert len(chown_calls) == 1
+        tmp_arg, uid_arg, gid_arg = chown_calls[0]
+        assert Path(tmp_arg).parent == resolved_target.parent
+        assert (uid_arg, gid_arg) == (1000, 1001)
+
+    @pytest.mark.skipif(
+        os.name != "posix", reason="POSIX file permission bits only"
+    )
+    def test_update_cookies_keeps_0600_under_umask_022(self, tmp_path):
+        """Replacing a 0644 credential file must not widen it to 0644 again."""
+        import stat as stat_module
+
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_tk"}), encoding="utf-8")
+        os.chmod(cookie_file, 0o644)
+
+        old_umask = os.umask(0o022)
+        try:
+            mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+            assert mgr.update_cookies({"_m_h5_tk": "new_tk"}).updated is True
+        finally:
+            os.umask(old_umask)
+
+        mode = stat_module.S_IMODE(cookie_file.stat().st_mode)
+        assert mode == 0o600
+
+
+# ═══════════════════════════════════════════════════════════════
+# credential_file_lock — cross-thread/cross-process serialization
+# ═══════════════════════════════════════════════════════════════
+
+def _hold_credential_lock_in_child(path: str, entered, release) -> None:
+    """Child-process body: take the lock, write newer cookies, hold it."""
+    with credential_file_lock(path):
+        write_private_json(path, {"_m_h5_tk": "child_9000", "cookie2": "child_c2"})
+        entered.set()
+        release.wait(60)
+
+
+class TestCredentialFileLock:
+    """One writer at a time per credential path."""
+
+    def test_lock_serializes_threads(self, tmp_path):
+        target = tmp_path / "taobao.json"
+        target.write_text(json.dumps({"_m_h5_tk": "tk"}), encoding="utf-8")
+        holder_inside = threading.Event()
+        release = threading.Event()
+        waiter_inside = threading.Event()
+
+        def holder():
+            with credential_file_lock(target):
+                holder_inside.set()
+                release.wait(5)
+
+        def waiter():
+            with credential_file_lock(target):
+                waiter_inside.set()
+
+        holder_thread = threading.Thread(target=holder)
+        holder_thread.start()
+        assert holder_inside.wait(5)
+
+        waiter_thread = threading.Thread(target=waiter)
+        waiter_thread.start()
+        # While the holder owns the lock, the second writer must not enter.
+        assert not waiter_inside.wait(0.2)
+
+        release.set()
+        assert waiter_inside.wait(5)
+        holder_thread.join(5)
+        waiter_thread.join(5)
+        assert not holder_thread.is_alive()
+        assert not waiter_thread.is_alive()
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+    def test_lock_file_is_created_private(self, tmp_path):
+        import stat as stat_module
+
+        target = tmp_path / "taobao.json"
+        with credential_file_lock(target):
+            lock_file = tmp_path / "taobao.json.lock"
+            assert lock_file.exists()
+            assert stat_module.S_IMODE(lock_file.stat().st_mode) == 0o600
+
+    def test_cross_process_lock_blocks_parent_writeback(self, tmp_path):
+        """A lock held by another process blocks, then stales, the parent write."""
+        import multiprocessing
+
+        target = tmp_path / "taobao.json"
+        target.write_text(
+            json.dumps({"_m_h5_tk": "old_account_1000", "cookie2": "old_c2"}),
+            encoding="utf-8",
+        )
+        mgr = CookieFileManager("taobao", cookies_path=str(target))
+        sig_before = read_file_signature(target)
+
+        ctx = multiprocessing.get_context("spawn")
+        entered = ctx.Event()
+        release = ctx.Event()
+        child = ctx.Process(
+            target=_hold_credential_lock_in_child,
+            args=(str(target), entered, release),
+            daemon=True,
+        )
+        done = threading.Event()
+        results: dict = {}
+
+        def parent_write():
+            results["result"] = mgr.update_cookies(
+                {"_m_h5_tk": "parent_rotated_2000"}, expected_sig=sig_before
+            )
+            done.set()
+
+        writer = threading.Thread(target=parent_write)
+        child.start()
+        try:
+            assert entered.wait(60), "child never acquired the credential lock"
+            writer.start()
+            # The child still owns the OS lock: the parent write must wait.
+            assert not done.wait(0.5), "parent write bypassed the cross-process lock"
+        finally:
+            release.set()
+            child.join(60)
+            if child.is_alive():
+                child.terminate()
+                child.join(10)
+
+        assert child.exitcode == 0
+        assert done.wait(20), "parent write never completed after the lock was freed"
+        writer.join(20)
+        assert results["result"].updated is False
+        assert results["result"].stale is True
+        assert json.loads(target.read_text(encoding="utf-8")) == {
+            "_m_h5_tk": "child_9000",
+            "cookie2": "child_c2",
+        }
+
+
+class TestSignatureCheckedWriteback:
+    """update_cookies() refuses stale writes and reports the locked signature."""
+
+    def test_returns_post_write_signature_computed_under_lock(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "old_tk_1000", "cookie2": "keep"}), encoding="utf-8"
+        )
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+        before = read_file_signature(cookie_file)
+
+        result = mgr.update_cookies({"_m_h5_tk": "rotated_tk_2000"}, expected_sig=before)
+
+        assert result.updated is True
+        assert result.reason == "updated"
+        assert result.signature == read_file_signature(cookie_file)
+        assert result.signature != before
+
+    def test_r1_relogin_before_write_is_not_clobbered(self, tmp_path):
+        """R1: re-login lands between the caller's check and the write."""
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "old_account_1000", "cookie2": "old_c2"}),
+            encoding="utf-8",
+        )
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+        sig_before = read_file_signature(cookie_file)
+
+        new_cookies = {
+            "_m_h5_tk": "new_account_9000",
+            "_m_h5_tk_enc": "new_enc",
+            "cookie2": "new_c2",
+            "_tb_token_": "new_tb",
+        }
+        with credential_file_lock(cookie_file):
+            write_private_json(cookie_file, new_cookies)
+
+        result = mgr.update_cookies(
+            {"_m_h5_tk": "old_rotated_2000", "cookie2": "old_rotated_c2"},
+            expected_sig=sig_before,
+        )
+
+        assert result.updated is False
+        assert result.stale is True
+        assert result.signature == read_file_signature(cookie_file)
+        assert json.loads(cookie_file.read_text(encoding="utf-8")) == new_cookies
+
+    def test_r2_relogin_save_waits_for_inflight_write(self, tmp_path, monkeypatch):
+        """R2: a re-login save cannot interleave between read and os.replace."""
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "old_account_1000", "cookie2": "old_c2"}),
+            encoding="utf-8",
+        )
+        mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+        sig_before = read_file_signature(cookie_file)
+
+        new_cookies = {"_m_h5_tk": "new_account_9000", "cookie2": "new_c2"}
+        write_started = threading.Event()
+        allow_write = threading.Event()
+        relogin_done = threading.Event()
+        real_write = write_private_json
+
+        def paused_write(path, data):
+            write_started.set()
+            assert allow_write.wait(5), "writeback was never released"
+            return real_write(path, data)
+
+        monkeypatch.setattr("cn_scraper_mcp.auth.write_private_json", paused_write)
+
+        results: dict = {}
+
+        def writeback():
+            results["result"] = mgr.update_cookies(
+                {"_m_h5_tk": "old_rotated_2000"}, expected_sig=sig_before
+            )
+
+        def relogin():
+            assert write_started.wait(5)
+            # Takes the same credential lock, so it must block until the
+            # writeback has fully finished (write + signature).
+            with credential_file_lock(cookie_file):
+                real_write(cookie_file, new_cookies)
+            relogin_done.set()
+
+        writer_thread = threading.Thread(target=writeback)
+        relogin_thread = threading.Thread(target=relogin)
+        writer_thread.start()
+        assert write_started.wait(5)
+        relogin_thread.start()
+        assert not relogin_done.wait(0.2), "re-login must wait for the writeback lock"
+
+        allow_write.set()
+        writer_thread.join(5)
+        assert relogin_done.wait(5)
+        relogin_thread.join(5)
+
+        assert results["result"].updated is True
+        # The newer login file wins because it is written after the lock is free.
+        assert json.loads(cookie_file.read_text(encoding="utf-8")) == new_cookies
+
+
+# ═══════════════════════════════════════════════════════════════
+# AuthProfile.resolve_login_port() — CDP port env override
+# ═══════════════════════════════════════════════════════════════
+
+class TestAuthProfileLoginPort:
+    """CDP login port defaults and environment variable overrides."""
+
+    def test_taobao_default_port_is_9222(self, monkeypatch):
+        monkeypatch.delenv("TAOBAO_CDP_PORT", raising=False)
+        assert AUTH_PROFILES["taobao"].resolve_login_port() == 9222
+
+    def test_taobao_cdp_port_env_override(self, monkeypatch):
+        monkeypatch.setenv("TAOBAO_CDP_PORT", "9333")
+        assert AUTH_PROFILES["taobao"].resolve_login_port() == 9333
+
+    @pytest.mark.parametrize("bad_port", ["abc", "80", "70000"])
+    def test_taobao_cdp_port_invalid_raises_value_error(self, monkeypatch, bad_port):
+        monkeypatch.setenv("TAOBAO_CDP_PORT", bad_port)
+        with pytest.raises(ValueError, match="TAOBAO_CDP_PORT"):
+            AUTH_PROFILES["taobao"].resolve_login_port()
