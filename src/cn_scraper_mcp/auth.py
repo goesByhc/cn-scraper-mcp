@@ -19,6 +19,7 @@ check_all_cookies()
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import enum
 import hashlib
@@ -26,6 +27,9 @@ import json
 import logging
 import os
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -298,6 +302,145 @@ def write_private_json(path: Path | str, data: dict) -> Path:
 
 
 # ═══════════════════════════════════════════════════════════════
+# Credential file lock — serializes credential file writers
+# ═══════════════════════════════════════════════════════════════
+
+# One in-process lock per credential path.  ``fcntl``/``msvcrt`` locks are
+# per open file description, so two threads of the same process opening the
+# ``.lock`` file separately would otherwise not reliably exclude each other.
+_LOCAL_LOCKS: dict[str, threading.Lock] = {}
+_LOCAL_LOCKS_GUARD = threading.Lock()
+
+_LOCK_RETRY_TIMEOUT = 30.0
+_LOCK_RETRY_SLEEP = 0.05
+
+
+def _local_lock_for(lock_path: Path) -> threading.Lock:
+    """Return the process-wide thread lock guarding *lock_path*."""
+    key = os.path.normcase(str(lock_path))
+    with _LOCAL_LOCKS_GUARD:
+        lock = _LOCAL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCAL_LOCKS[key] = lock
+        return lock
+
+
+def _acquire_file_lock(fd: int) -> None:
+    """Block until the exclusive cross-process lock on *fd* is held."""
+    if os.name == "nt":
+        import msvcrt
+
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+            os.fsync(fd)
+        deadline = time.monotonic() + _LOCK_RETRY_TIMEOUT
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                # LK_LOCK already retries for ~10 s internally.
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_LOCK_RETRY_SLEEP)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _release_file_lock(fd: int) -> None:
+    """Release the exclusive cross-process lock held on *fd*."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def credential_file_lock(path: Path | str) -> Iterator[Path]:
+    """Hold the exclusive lock for the credential file at *path*.
+
+    Serializes credential writers both across processes (``flock`` on POSIX,
+    ``msvcrt.locking`` on Windows) and across threads of this process.  The
+    sidecar ``<name>.lock`` file lives next to the resolved target and is
+    created at mode ``0o600``.  The lock file is intentionally never deleted:
+    unlinking it would let a second process lock a different inode.
+
+    Every write to a cookie/credential JSON file must happen inside this
+    context so signature-checked writers cannot interleave with a re-login
+    save.  The lock is **not** re-entrant.
+
+    Yields:
+        The resolved lock file path.
+    """
+    target = Path(path).resolve()
+    lock_path = target.with_name(f"{target.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with _local_lock_for(lock_path):
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            _acquire_file_lock(fd)
+            try:
+                yield lock_path
+            finally:
+                _release_file_lock(fd)
+        finally:
+            os.close(fd)
+
+
+# ═══════════════════════════════════════════════════════════════
+# Cookie update result
+# ═══════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True)
+class CookieUpdateResult:
+    """Outcome of :meth:`CookieFileManager.update_cookies`.
+
+    Attributes:
+        updated:   ``True`` only when the file was actually replaced.
+        reason:    Machine-readable cause — ``updated``, ``noop``, ``empty``,
+                   ``missing``, ``invalid``, ``stale`` or ``error``.
+        signature: ``(mtime_ns, size, sha256)`` of the file as seen while the
+                   credential lock was held (the freshly written bytes when
+                   ``updated`` is ``True``).
+    """
+
+    updated: bool
+    reason: str
+    signature: tuple[int, int, bytes] | None = None
+
+    @property
+    def stale(self) -> bool:
+        """Whether the write was refused because the file changed on disk."""
+        return self.reason == "stale"
+
+    def __bool__(self) -> bool:
+        return self.updated
+
+
+def _read_json_with_signature(path: Path | str) -> tuple[object, tuple[int, int, bytes]]:
+    """Read *path* once and return ``(parsed_json, signature)`` for those bytes."""
+    with open(path, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        raw = fh.read()
+    return json.loads(raw), (st.st_mtime_ns, st.st_size, hashlib.sha256(raw).digest())
+
+
+# ═══════════════════════════════════════════════════════════════
 # CookieFileManager
 # ═══════════════════════════════════════════════════════════════
 
@@ -521,16 +664,50 @@ class CookieFileManager:
         except (json.JSONDecodeError, OSError):
             return {}
 
-    def update_cookies(self, updates: dict[str, str]) -> bool:
+    def load_with_signature(self) -> tuple[dict, tuple[int, int, bytes] | None]:
+        """Read the cookie dict and the signature of the very same bytes.
+
+        Returns ``({}, None)`` when the file is missing or unreadable.  The
+        returned signature has the same ``(mtime_ns, size, sha256)`` shape as
+        :func:`read_file_signature`, so callers can store it and detect later
+        external writes without re-reading the file.
+        """
+        path = self.resolve_path()
+        try:
+            data, sig = _read_json_with_signature(path)
+        except (OSError, ValueError):
+            return {}, None
+        if not isinstance(data, dict):
+            return {}, sig
+        return data, sig
+
+    def update_cookies(
+        self,
+        updates: dict[str, str],
+        expected_sig: tuple[int, int, bytes] | None = None,
+    ) -> CookieUpdateResult:
         """Atomically merge updated cookie pairs into the existing cookie JSON file.
 
         Preserves all untouched keys in the existing flat-dict JSON file and writes
         via a same-directory temporary file (mode ``0o600``) + ``os.replace``.
+        The read, the signature check, the write and the post-write signature are
+        all performed while :func:`credential_file_lock` is held, so a concurrent
+        re-login save can never interleave with a stale writeback.
+
         Never raises on missing files, malformed JSON, or read-only filesystems —
-        logs a warning (key names only, never values) and returns ``False``.
+        logs a warning (key names only, never values) and reports an ``error``
+        result instead.
+
+        Args:
+            updates: Cookie name → value pairs to merge in.
+            expected_sig: Signature of the bytes the caller based *updates* on.
+                When given and the file on disk no longer matches, nothing is
+                written and a ``stale`` result is returned.
 
         Returns:
-            ``True`` if the cookie file was updated on disk, ``False`` otherwise.
+            :class:`CookieUpdateResult` — ``updated`` is ``True`` only when the
+            file was replaced, and ``signature`` is the new file signature
+            computed under the lock (never re-read outside it).
         """
         clean_updates = {
             k: v
@@ -538,7 +715,7 @@ class CookieFileManager:
             if isinstance(k, str) and k and isinstance(v, str) and v
         }
         if not clean_updates:
-            return False
+            return CookieUpdateResult(False, "empty")
 
         raw_path = self.resolve_path()
         if not raw_path.exists():
@@ -546,42 +723,60 @@ class CookieFileManager:
                 "Skipping cookie persistence for %s: cookie file does not exist",
                 self.platform,
             )
-            return False
+            return CookieUpdateResult(False, "missing")
 
         try:
-            target_path = raw_path.resolve()
-            with open(target_path, encoding="utf-8") as fh:
-                existing = json.load(fh)
-        except (json.JSONDecodeError, OSError) as exc:
+            with credential_file_lock(raw_path):
+                return self._update_cookies_locked(raw_path, clean_updates, expected_sig)
+        except OSError as exc:
+            logger.warning(
+                "Failed to persist updated cookies for %s: %s",
+                self.platform,
+                type(exc).__name__,
+            )
+            return CookieUpdateResult(False, "error")
+
+    def _update_cookies_locked(
+        self,
+        raw_path: Path,
+        clean_updates: dict[str, str],
+        expected_sig: tuple[int, int, bytes] | None,
+    ) -> CookieUpdateResult:
+        """Merge-and-write body executed while the credential lock is held."""
+        target_path = raw_path.resolve()
+        try:
+            existing, current_sig = _read_json_with_signature(target_path)
+        except (OSError, ValueError) as exc:
             logger.warning(
                 "Failed to read cookie file for %s before update: %s",
                 self.platform,
                 type(exc).__name__,
             )
-            return False
+            return CookieUpdateResult(False, "error")
+
+        if expected_sig is not None and current_sig != expected_sig:
+            logger.debug(
+                "Refusing stale cookie writeback for %s: file changed on disk",
+                self.platform,
+            )
+            return CookieUpdateResult(False, "stale", current_sig)
 
         if not isinstance(existing, dict):
             logger.warning(
                 "Skipping cookie persistence for %s: JSON root is not an object",
                 self.platform,
             )
-            return False
+            return CookieUpdateResult(False, "invalid", current_sig)
 
         changed_keys = sorted(k for k, v in clean_updates.items() if existing.get(k) != v)
         if not changed_keys:
-            return False
+            return CookieUpdateResult(False, "noop", current_sig)
 
         merged = {**existing, **clean_updates}
-        try:
-            write_private_json(target_path, merged)
-        except OSError as exc:
-            logger.warning(
-                "Failed to persist updated cookies for %s (keys=%s): %s",
-                self.platform,
-                changed_keys,
-                type(exc).__name__,
-            )
-            return False
+        write_private_json(target_path, merged)
+        new_sig = read_file_signature(target_path)
+        if new_sig is None:
+            return CookieUpdateResult(False, "error")
 
         logger.info(
             "Persisted %d rotated cookie(s) for %s: names=%s",
@@ -589,7 +784,7 @@ class CookieFileManager:
             self.platform,
             changed_keys,
         )
-        return True
+        return CookieUpdateResult(True, "updated", new_sig)
 
     @property
     def data(self) -> dict | None:
@@ -699,7 +894,9 @@ __all__ = [
     "AUTH_PROFILES",
     # Managers
     "CookieFileManager",
+    "CookieUpdateResult",
     "check_all_cookies",
+    "credential_file_lock",
     "read_file_signature",
     "write_private_json",
     # Constants

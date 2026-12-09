@@ -106,12 +106,15 @@ class TaobaoEngine:
         for k, v in self.cookies.items():
             self.session.cookies.set(k, v, domain=".taobao.com")
 
-        # Shared HTTP client with retry/backoff/rate-limit
+        # Shared HTTP client with retry/backoff/rate-limit.  Every Taobao
+        # request (MTOP API, retries, item-page fallback) shares one bucket so
+        # the minimum interval also applies across different taobao.com hosts.
         self.http = HttpClient(
             timeout=15,
             max_retries=3,
             backoff_base=1.0,
             rate_limit_interval=_resolve_min_interval(),
+            rate_limit_key="taobao",
         )
 
     # ── internal helpers ─────────────────────────────────
@@ -167,6 +170,17 @@ class TaobaoEngine:
             return None
         return val if isinstance(val, str) and val else None
 
+    def _mark_cookies_stale(self, keys: list[str]) -> None:
+        """Flag the loaded snapshot as outdated and warn once per stale event."""
+        first_notice = not getattr(self, "_cookies_file_stale", False)
+        self._cookies_file_stale = True
+        if first_notice:
+            logger.warning(
+                "Skipped rotated cookie writeback for taobao: cookie file "
+                "changed on disk since it was loaded (keys=%s)",
+                keys,
+            )
+
     def _persist_rotated_cookies(self) -> None:
         """Persist rotated session cookies to disk if any tracked key changed.
 
@@ -174,8 +188,11 @@ class TaobaoEngine:
         since it was loaded (e.g. a re-login wrote fresh account cookies while
         this request was in flight), the rotated tokens from the old session
         are discarded and the engine reloads the newer file on its next
-        request.  The signature check and the write happen under the same
-        request lock.
+        request.  The signature check runs again inside
+        ``CookieFileManager.update_cookies`` while the cross-process credential
+        lock is held, so a re-login save can never interleave between the check
+        and the replace.  The new signature comes back from that locked write —
+        never from a separate re-read after releasing the lock.
         """
         with self._get_request_lock():
             mgr = getattr(self, "_cookie_mgr", None)
@@ -193,34 +210,40 @@ class TaobaoEngine:
             if not updates:
                 return
 
-            current_sig = read_file_signature(self.cookies_path)
-            if current_sig != getattr(self, "_cookies_file_sig", None):
+            loaded_sig = getattr(self, "_cookies_file_sig", None)
+            if read_file_signature(self.cookies_path) != loaded_sig:
                 # File was replaced underneath us (re-login / new account).
                 # Keep the newer file intact and reload it next request.
-                self._cookies_file_stale = True
-                logger.warning(
-                    "Skipped rotated cookie writeback for taobao: cookie file "
-                    "changed on disk since it was loaded (keys=%s)",
-                    sorted(updates),
-                )
+                self._mark_cookies_stale(sorted(updates))
                 return
 
-            if mgr.update_cookies(updates):
-                self._cookies_file_sig = read_file_signature(self.cookies_path)
+            result = mgr.update_cookies(updates, expected_sig=loaded_sig)
+            if result.stale:
+                self._mark_cookies_stale(sorted(updates))
+                return
+            if result.updated and result.signature is not None:
+                self._cookies_file_sig = result.signature
             # Update in-memory snapshot even if disk is read-only so we don't
             # repeatedly attempt failing writes for the same rotated values.
             self.cookies.update(updates)
 
     def _reload_cookies_if_stale(self) -> None:
-        """Reload the cookie file when a discarded writeback marked it stale."""
+        """Reload the cookie file when it changed on disk since it was loaded.
+
+        Runs at the start of every MTOP/page request: a re-login is picked up
+        even when no rotated-token writeback happened and therefore never set
+        the stale flag.
+        """
         with self._get_request_lock():
-            if not getattr(self, "_cookies_file_stale", False):
-                return
-            sig = read_file_signature(self.cookies_path)
+            was_stale = getattr(self, "_cookies_file_stale", False)
+            sig = read_file_signature(getattr(self, "cookies_path", None))
             if sig is None:
                 return
-            data = self._cookie_mgr.load()
-            if not data:
+            if not was_stale and sig == getattr(self, "_cookies_file_sig", None):
+                return
+
+            data, loaded_sig = self._cookie_mgr.load_with_signature()
+            if not data or loaded_sig is None:
                 self._cookies_file_stale = False
                 return
 
@@ -239,8 +262,14 @@ class TaobaoEngine:
                     except Exception:
                         pass
 
-            self._cookies_file_sig = sig
+            self._cookies_file_sig = loaded_sig
             self._cookies_file_stale = False
+            if was_stale:
+                logger.info("Reloaded taobao cookie file after a skipped writeback")
+            else:
+                logger.warning(
+                    "Reloaded taobao cookie file: it changed on disk since it was loaded"
+                )
 
     @staticmethod
     def _format_ret(ret: object) -> str:

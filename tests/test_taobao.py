@@ -4,16 +4,22 @@ ALL mocks — no real network, filesystem, or Chrome.
 """
 
 import json
+import logging
 import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from cn_scraper_mcp import server
-from cn_scraper_mcp.auth import read_file_signature
+from cn_scraper_mcp.auth import (
+    credential_file_lock,
+    read_file_signature,
+    write_private_json,
+)
 from cn_scraper_mcp.engines.taobao import (
     DEFAULT_MIN_INTERVAL,
     MAX_MIN_INTERVAL,
@@ -552,6 +558,228 @@ class TestTaobaoStaleTokenWriteback:
         assert eng._get_token() == "new"  # token part before the first underscore
         assert eng.cookies_file_sig == read_file_signature(cookie_file)
         assert eng._cookies_file_stale is False
+
+
+class TestTaobaoLockedWriteback:
+    """R3: writeback signature must come from the locked write, not a re-read."""
+
+    def test_r3_relogin_after_replace_is_not_adopted_as_engine_signature(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        initial = {
+            "_m_h5_tk": "old_account_1000",
+            "_m_h5_tk_enc": "old_enc",
+            "cookie2": "old_c2",
+            "_tb_token_": "old_tb",
+        }
+        cookie_file.write_text(json.dumps(initial), encoding="utf-8")
+
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+        eng.session.cookies.set("_m_h5_tk", "old_rotated_2000", domain=".taobao.com")
+
+        write_done = threading.Event()
+        real_write = write_private_json
+
+        def signaling_write(path, data):
+            saved = real_write(path, data)
+            write_done.set()
+            return saved
+
+        new_cookies = {
+            "_m_h5_tk": "new_account_9000",
+            "_m_h5_tk_enc": "new_enc",
+            "cookie2": "new_c2",
+            "_tb_token_": "new_tb",
+        }
+
+        def relogin():
+            # Fires between the engine's os.replace and its clean-up while the
+            # engine still holds the credential lock, so this must wait.
+            assert write_done.wait(5), "engine never wrote the cookie file"
+            with credential_file_lock(cookie_file):
+                real_write(cookie_file, new_cookies)
+
+        relogin_thread = threading.Thread(target=relogin)
+        relogin_thread.start()
+        with patch("cn_scraper_mcp.auth.write_private_json", signaling_write):
+            eng._persist_rotated_cookies()
+        relogin_thread.join(5)
+        assert not relogin_thread.is_alive(), "re-login never completed"
+
+        assert json.loads(cookie_file.read_text(encoding="utf-8")) == new_cookies
+
+        # The engine kept the signature of its own write; it did not adopt the
+        # re-login's signature by re-reading outside the lock.
+        assert eng.cookies_file_sig is not None
+        assert eng.cookies_file_sig != read_file_signature(cookie_file)
+        assert eng.cookies["_m_h5_tk"] == "old_rotated_2000"
+
+        # The next request start notices the newer file and reloads it.
+        eng._reload_cookies_if_stale()
+        assert eng.cookies == new_cookies
+        assert eng._get_cookie("_m_h5_tk") == "new_account_9000"
+        assert eng.cookies_file_sig == read_file_signature(cookie_file)
+        assert eng._cookies_file_stale is False
+
+
+class TestTaobaoCookieReload:
+    """The file signature is checked at the start of every request."""
+
+    def test_mtop_reloads_external_login_without_writeback(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps(
+                {
+                    "_m_h5_tk": "old_tk_1000",
+                    "_tb_token_": "old_tb",
+                    "cookie2": "old_c2",
+                    "old_only": "only_in_old_account",
+                }
+            ),
+            encoding="utf-8",
+        )
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+        assert getattr(eng, "_cookies_file_stale", False) is False
+
+        new_cookies = {
+            "_m_h5_tk": "new_tk_9000",
+            "_m_h5_tk_enc": "new_enc",
+            "_tb_token_": "new_tb",
+            "cookie2": "new_c2",
+        }
+        # External re-login (no token rotation happened in this engine).
+        with credential_file_lock(cookie_file):
+            write_private_json(cookie_file, new_cookies)
+
+        eng.http.get_json = Mock(return_value=(200, _normal_search_ret()))
+
+        result = eng.search("测试商品", limit=1)
+
+        assert len(result["items"]) == 1
+        assert eng.cookies == new_cookies
+        assert eng._get_cookie("_m_h5_tk") == "new_tk_9000"
+        assert eng._get_cookie("old_only") is None  # old account cookies dropped
+        assert eng.cookies_file_sig == read_file_signature(cookie_file)
+        assert getattr(eng, "_cookies_file_stale", False) is False
+
+    def test_stale_writeback_warning_logged_once_per_call(self, tmp_path, caplog):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps(
+                {"_m_h5_tk": "old_tk_1000", "_tb_token_": "old_tb", "cookie2": "old_c2"}
+            ),
+            encoding="utf-8",
+        )
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+
+        relogin_done = False
+
+        def fake_get_json(url, **kwargs):
+            nonlocal relogin_done
+            if not relogin_done:
+                relogin_done = True
+                eng.session.cookies.set("_m_h5_tk", "old_rotated_2000", domain=".taobao.com")
+                with credential_file_lock(cookie_file):
+                    write_private_json(
+                        cookie_file,
+                        {
+                            "_m_h5_tk": "new_tk_9000",
+                            "_tb_token_": "new_tb",
+                            "cookie2": "new_c2",
+                        },
+                    )
+            # TOKEN errors make _mtop retry, exercising multiple writebacks.
+            return (200, {"ret": ["FAIL_SYS_TOKEN_EXPIRED::令牌过期"], "data": {}})
+
+        eng.http.get_json = Mock(side_effect=fake_get_json)
+
+        with caplog.at_level(logging.WARNING, logger="cn_scraper_mcp.engines.taobao"):
+            eng._mtop("mtop.test.api", "1.0", {}, tries=3)
+
+        warnings = [
+            r for r in caplog.records if "Skipped rotated cookie writeback" in r.message
+        ]
+        assert len(warnings) == 1
+        assert json.loads(cookie_file.read_text(encoding="utf-8"))["_m_h5_tk"] == "new_tk_9000"
+
+
+class TestTaobaoSharedRateLimitBucket:
+    """MTOP, retries and the item-page fallback share one minimum interval."""
+
+    def test_engine_rate_limit_key_covers_all_taobao_hosts(self, tmp_path):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_1000", "_tb_token_": "tb", "cookie2": "c2"}),
+            encoding="utf-8",
+        )
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+
+        buckets = {
+            eng.http._bucket("h5api.m.taobao.com"),
+            eng.http._bucket("item.taobao.com"),
+            eng.http._bucket("detail.tmall.com"),
+        }
+        assert len(buckets) == 1
+
+    def test_mtop_then_page_fallback_waits_full_interval(self, tmp_path, monkeypatch):
+        min_interval = 2.0
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", str(min_interval))
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_1000", "_tb_token_": "tb", "cookie2": "c2"}),
+            encoding="utf-8",
+        )
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+
+        clock = {"now": 1000.0}
+        request_times: list[float] = []
+        sleeps: list[float] = []
+
+        def fake_monotonic() -> float:
+            return clock["now"]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        # Replace only http.py's view of time so the global clock is untouched.
+        monkeypatch.setattr(
+            "cn_scraper_mcp.http.time",
+            SimpleNamespace(monotonic=fake_monotonic, sleep=fake_sleep),
+        )
+
+        def fake_request(method, url, **kwargs):
+            request_times.append(clock["now"])
+            return MagicMock(
+                status_code=200,
+                text=json.dumps(
+                    {"ret": ["FAIL_SYS_HSF_INVOKE_ERROR::服务异常"], "data": {}}
+                ),
+                headers={"Content-Type": "application/json"},
+            )
+
+        page_body = (
+            '<script>var itemId = "123456";</script>'
+            '<span class="mainTitle--abc" title="测试商品">测试商品</span>'
+            '<span class="shopName--abc" title="测试店铺">测试店铺</span>'
+        )
+
+        def fake_get(url, **kwargs):
+            request_times.append(clock["now"])
+            return MagicMock(status_code=200, text=page_body)
+
+        eng.session = MagicMock()
+        eng.session.request = Mock(side_effect=fake_request)
+        eng.session.get = Mock(side_effect=fake_get)
+
+        result = eng.item_detail("123456")
+
+        assert result["title"] == "测试商品"
+        assert len(request_times) == 2
+        gap = request_times[1] - request_times[0]
+        assert gap >= min_interval - 1e-9, f"fallback only waited {gap}s"
+        assert any(abs(s - min_interval) < 1e-9 for s in sleeps)
+        eng.session.request.assert_called_once()
+        eng.session.get.assert_called_once()
 
 
 class TestTaobaoRiskControlAndInterval:

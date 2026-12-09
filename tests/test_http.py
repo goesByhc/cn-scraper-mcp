@@ -6,10 +6,27 @@ ALL mocks — no real network requests.
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 from cn_scraper_mcp.http import HttpClient
+
+
+@contextmanager
+def _fake_sleep_clock():
+    """Replace time.sleep/time.monotonic with an instant fake clock."""
+    clock = {"now": 1000.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    with patch("time.sleep", side_effect=fake_sleep), \
+         patch("time.monotonic", side_effect=lambda: clock["now"]):
+        yield sleeps
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -262,11 +279,11 @@ class TestGetJson5xx:
         )
 
         with patch("urllib.request.urlopen", side_effect=http_err):
-            with patch("time.sleep", return_value=None) as mock_sleep:
+            with _fake_sleep_clock() as mock_sleep:
                 status, data = client.get_json("https://api.example.com/data")
 
         # max_retries=2 → 3 total attempts, 2 retries → 2 sleeps
-        assert mock_sleep.call_count == 2
+        assert len(mock_sleep) == 2
         assert status == 500
         assert "error" in data
         # Error could be about JSON parse failing (empty body) or server error
@@ -284,10 +301,10 @@ class TestGetJson5xx:
         ]
 
         with patch("urllib.request.urlopen", side_effect=_mock_urlopen_with_responses(responses)):
-            with patch("time.sleep", return_value=None) as mock_sleep:
+            with _fake_sleep_clock() as mock_sleep:
                 status, data = client.get_json("https://api.example.com/data")
 
-        assert mock_sleep.call_count == 1
+        assert len(mock_sleep) == 1
         assert status == 200
         assert data == {"ok": True}
 
@@ -301,13 +318,11 @@ class TestGetJson5xx:
         )
 
         with patch("urllib.request.urlopen", side_effect=http_err):
-            with patch("time.sleep", return_value=None) as mock_sleep:
+            with _fake_sleep_clock() as mock_sleep:
                 client.get_json("https://api.example.com/data")
 
         # 4 attempts total, 3 retries → 3 sleeps: 1.0, 2.0, 4.0
-        assert mock_sleep.call_count == 3
-        sleep_times = [call.args[0] for call in mock_sleep.call_args_list]
-        assert sleep_times == [1.0, 2.0, 4.0]
+        assert mock_sleep == [1.0, 2.0, 4.0]
 
 
 # ── get_json: timeout / connection errors ──────────────────────────────────
@@ -317,11 +332,11 @@ class TestGetJsonConnectionErrors:
         client = HttpClient(max_retries=3, backoff_base=0.01)
 
         with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
-            with patch("time.sleep", return_value=None) as mock_sleep:
+            with _fake_sleep_clock() as mock_sleep:
                 status, data = client.get_json("https://api.example.com/data")
 
         # 4 attempts, 3 retries → 3 sleeps
-        assert mock_sleep.call_count == 3
+        assert len(mock_sleep) == 3
         assert status == 0
         assert "error" in data
         assert "Connection failed" in data["error"]
@@ -332,10 +347,10 @@ class TestGetJsonConnectionErrors:
         client = HttpClient(max_retries=2, backoff_base=0.01)
 
         with patch("urllib.request.urlopen", side_effect=URLError("refused")):
-            with patch("time.sleep", return_value=None) as mock_sleep:
+            with _fake_sleep_clock() as mock_sleep:
                 status, data = client.get_json("https://api.example.com/data")
 
-        assert mock_sleep.call_count == 2
+        assert len(mock_sleep) == 2
         assert status == 0
         assert "refused" in data["error"]
 
@@ -350,10 +365,10 @@ class TestGetJsonConnectionErrors:
         ]
 
         with patch("urllib.request.urlopen", side_effect=_mock_urlopen_with_responses(responses)):
-            with patch("time.sleep", return_value=None) as mock_sleep:
+            with _fake_sleep_clock() as mock_sleep:
                 status, data = client.get_json("https://api.example.com/data")
 
-        assert mock_sleep.call_count == 2
+        assert len(mock_sleep) == 2
         assert status == 200
         assert data == {"recovered": True}
 
@@ -427,6 +442,26 @@ class TestRateLimiting:
             if c.args and c.args[0] >= 1.0
         ]
         assert len(rate_limit_sleeps) == 0
+
+    def test_concurrent_calls_reserve_evenly_spaced_slots(self):
+        """Slot reservation under the lock keeps concurrent callers spaced out."""
+        min_interval = 0.05
+        client = HttpClient(max_retries=0, rate_limit_interval=min_interval)
+        starts: list[float] = []
+        starts_lock = threading.Lock()
+
+        def worker(_idx: int) -> None:
+            client.rate_limit("https://shared.example.com/page")
+            with starts_lock:
+                starts.append(time.monotonic())
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(worker, range(4)))
+
+        starts.sort()
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
+        assert len(gaps) == 3
+        assert all(gap >= min_interval - 0.01 for gap in gaps), f"gaps too small: {gaps}"
 
     def test_503_retry_waits_at_least_min_interval(self):
         """Transport retries must honor the per-host minimum interval."""
@@ -512,13 +547,13 @@ class TestGetJsonWithSession:
 
         mock_session.request.side_effect = [resp1, resp2]
 
-        with patch("time.sleep", return_value=None) as mock_sleep:
+        with _fake_sleep_clock() as mock_sleep:
             status, data = client.get_json(
                 "https://api.example.com/data",
                 session=mock_session,
             )
 
-        assert mock_sleep.call_count == 1
+        assert len(mock_sleep) == 1
         assert status == 200
         assert data == {"ok": True}
 

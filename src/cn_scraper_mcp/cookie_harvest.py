@@ -32,6 +32,7 @@ from cn_scraper_mcp.auth import (
     AUTH_PROFILES,
     DEFAULT_COOKIE_DIR,
     CookieFileManager,
+    credential_file_lock,
     write_private_json,
 )
 from cn_scraper_mcp.engines.cdp import CDPClient, close_browser, is_chrome_running, launch_chrome
@@ -249,7 +250,10 @@ class CookieHarvester:
             save_path = CookieFileManager(platform).resolve_path()
         # Created at mode 0600 from the start so umask 022 cannot widen it.
         # write_private_json also creates the parent directory if needed.
-        saved_path = write_private_json(save_path, cookie_dict)
+        # The credential lock serializes this full-file replace against an
+        # engine's signature-checked token writeback.
+        with credential_file_lock(save_path):
+            saved_path = write_private_json(save_path, cookie_dict)
         # Log names ONLY — never values
         cookie_names = sorted(cookie_dict.keys())
         logger.info(

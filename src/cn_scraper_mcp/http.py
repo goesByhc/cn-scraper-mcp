@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -53,7 +55,7 @@ class HttpClient:
     - Exponential backoff: 1s → 2s → 4s (max 3 retries)
     - Checks Content-Type is application/json before parsing
     - Checks HTTP status before attempting JSON parse
-    - Per-host rate limiting (minimum interval between requests)
+    - Per-host (or shared-bucket) rate limiting (minimum interval between requests)
     - Sanitized logging: host+path, never cookies or response body
     - Accepts custom headers (User-Agent, Cookie)
     """
@@ -65,6 +67,7 @@ class HttpClient:
         backoff_base: float = 1.0,
         rate_limit_interval: float = 0.5,
         default_headers: dict[str, str] | None = None,
+        rate_limit_key: str | Callable[[str], str] | None = None,
     ):
         """Create a new HttpClient.
 
@@ -75,13 +78,19 @@ class HttpClient:
                           sleep: base, base*2, base*4, ...
             rate_limit_interval: Minimum seconds between requests to the same host.
             default_headers: Headers included on every request (e.g. User-Agent).
+            rate_limit_key: Optional fixed bucket name (or host → bucket
+                          mapping) so several hosts share one minimum-interval
+                          budget.  Taobao uses ``"taobao"`` for MTOP API calls
+                          and item-page fallbacks alike.
         """
         self.timeout = timeout
         self.max_retries = max_retries
         self.backoff_base = backoff_base
         self.rate_limit_interval = rate_limit_interval
         self.default_headers = default_headers or {}
+        self.rate_limit_key = rate_limit_key
         self._last_request_time: dict[str, float] = {}
+        self._rate_limit_lock = threading.Lock()
 
     # ── public API ──────────────────────────────────────────────
 
@@ -227,16 +236,15 @@ class HttpClient:
                 # Retry on 5xx, not 4xx
                 if 500 <= status < 600:
                     if attempt < self.max_retries:
-                        delay = max(
-                            self.backoff_base * (2 ** attempt),
-                            self._rate_limit_remaining(host),
+                        target = self._reserve_request_slot(
+                            host, not_before=self.backoff_base * (2 ** attempt)
                         )
                         logger.warning(
                             "[HttpClient] %s %s → %d, retrying in %.1fs",
-                            method, short_url, status, delay,
+                            method, short_url, status,
+                            max(0.0, target - time.monotonic()),
                         )
-                        time.sleep(delay)
-                        self._mark_request(host)
+                        self._sleep_until(target)
                         continue
                     # Max retries exhausted on 5xx
                     return (status, {"error": f"Server error {status} after {self.max_retries + 1} attempts", "detail": raw[:300], "_status": status, "_content_type": ct})
@@ -261,16 +269,15 @@ class HttpClient:
                     # 4xx — don't retry
                     return (status, {"_raw": body, "_content_type": e.headers.get("Content-Type", ""), "_status": status})
                 if 500 <= status < 600 and attempt < self.max_retries:
-                    delay = max(
-                        self.backoff_base * (2 ** attempt),
-                        self._rate_limit_remaining(host),
+                    target = self._reserve_request_slot(
+                        host, not_before=self.backoff_base * (2 ** attempt)
                     )
                     logger.warning(
                         "[HttpClient] %s %s → %d, retrying in %.1fs",
-                        method, short_url, status, delay,
+                        method, short_url, status,
+                        max(0.0, target - time.monotonic()),
                     )
-                    time.sleep(delay)
-                    self._mark_request(host)
+                    self._sleep_until(target)
                     continue
                 return (status, {"_raw": body, "_content_type": e.headers.get("Content-Type", ""), "_status": status})
 
@@ -278,17 +285,16 @@ class HttpClient:
                 last_error = str(e)
                 short_url = self._short_url(full_url)
                 if attempt < self.max_retries:
-                    delay = max(
-                        self.backoff_base * (2 ** attempt),
-                        self._rate_limit_remaining(host),
+                    target = self._reserve_request_slot(
+                        host, not_before=self.backoff_base * (2 ** attempt)
                     )
                     logger.warning(
                         "[HttpClient] %s %s → %s, retrying in %.1fs (attempt %d/%d)",
-                        method, short_url, type(e).__name__, delay,
+                        method, short_url, type(e).__name__,
+                        max(0.0, target - time.monotonic()),
                         attempt + 1, self.max_retries + 1,
                     )
-                    time.sleep(delay)
-                    self._mark_request(host)
+                    self._sleep_until(target)
                     continue
                 logger.error(
                     "[HttpClient] %s %s → %s after all retries",
@@ -362,27 +368,63 @@ class HttpClient:
         if host:
             self._rate_limit(host)
 
+    def _bucket(self, host: str) -> str:
+        """Return the rate-limit bucket name for *host*."""
+        key = self.rate_limit_key
+        if key is None:
+            return host
+        if callable(key):
+            return key(host)
+        return key
+
+    def _reserve_request_slot(self, host: str, *, not_before: float = 0.0) -> float:
+        """Reserve the next send slot for *host*; return its monotonic time.
+
+        Slots are assigned under a lock but sleeping happens outside it, so
+        concurrent callers queue up at the configured minimum interval instead
+        of racing on a single "last request" timestamp.
+        """
+        if not host:
+            return time.monotonic() + max(0.0, not_before)
+        bucket = self._bucket(host)
+        with self._rate_limit_lock:
+            now = time.monotonic()
+            earliest = now + max(0.0, not_before)
+            last = self._last_request_time.get(bucket)
+            if last is not None:
+                earliest = max(earliest, last + self.rate_limit_interval)
+            self._last_request_time[bucket] = earliest
+        return earliest
+
+    @staticmethod
+    def _sleep_until(target: float) -> None:
+        """Sleep until the monotonic *target*, tolerating early wake-ups."""
+        while True:
+            remaining = target - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(remaining)
+
     def _rate_limit_remaining(self, host: str) -> float:
         """Seconds still owed before the next request to *host* is allowed."""
         if not host:
             return 0.0
-        last = self._last_request_time.get(host)
-        if last is None:
+        bucket = self._bucket(host)
+        with self._rate_limit_lock:
+            target = self._last_request_time.get(bucket)
+        if target is None:
             return 0.0
-        elapsed = time.monotonic() - last
-        return max(0.0, self.rate_limit_interval - elapsed)
+        return max(0.0, target - time.monotonic())
 
     def _mark_request(self, host: str) -> None:
         """Record that a request to *host* is starting now."""
         if host:
-            self._last_request_time[host] = time.monotonic()
+            with self._rate_limit_lock:
+                self._last_request_time[self._bucket(host)] = time.monotonic()
 
     def _rate_limit(self, host: str) -> None:
-        """Enforce minimum interval between requests to the same host."""
-        remaining = self._rate_limit_remaining(host)
-        if remaining > 0:
-            time.sleep(remaining)
-        self._mark_request(host)
+        """Enforce minimum interval between requests to the same bucket."""
+        self._sleep_until(self._reserve_request_slot(host))
 
     @staticmethod
     def _short_url(url: str) -> str:
