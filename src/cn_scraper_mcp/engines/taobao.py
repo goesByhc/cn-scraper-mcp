@@ -93,13 +93,7 @@ class TaobaoEngine:
         self.cookies, self._cookies_file_sig = self._cookie_mgr.load_with_signature()
 
         if not self.cookies:
-            raise FileNotFoundError(
-                f"Cookie file not found: {self.cookies_path}\n"
-                "Export your Taobao cookies from a logged-in browser as JSON.\n"
-                "Required keys: _m_h5_tk, _m_h5_tk_enc, _tb_token_, cookie2, "
-                "cna, unb, _nk_, ...\n"
-                "See README for instructions."
-            )
+            raise self._missing_cookies_error()
         self._request_lock = threading.RLock()
         self.session = creq.Session(impersonate="chrome")
         for k, v in self.cookies.items():
@@ -226,6 +220,26 @@ class TaobaoEngine:
             # repeatedly attempt failing writes for the same rotated values.
             self.cookies.update(updates)
 
+    def _missing_cookies_error(self) -> FileNotFoundError:
+        return FileNotFoundError(
+            f"Cookie file not found: {self.cookies_path}\n"
+            "Export your Taobao cookies from a logged-in browser as JSON.\n"
+            "Required keys: _m_h5_tk, _m_h5_tk_enc, _tb_token_, cookie2, "
+            "cna, unb, _nk_, ...\n"
+            "See README for instructions."
+        )
+
+    def _drop_session_cookies(self) -> None:
+        """Forget every in-memory cookie (file deleted/emptied = logged out)."""
+        self.cookies = {}
+        session = getattr(self, "session", None)
+        cookies = getattr(session, "cookies", None)
+        if cookies is None:
+            return
+        jar = cookies if isinstance(cookies, http.cookiejar.CookieJar) else getattr(cookies, "jar", None)
+        if isinstance(jar, http.cookiejar.CookieJar):
+            jar.clear()
+
     def _reload_cookies_if_stale(self) -> None:
         """Reload the cookie file when it changed on disk since it was loaded.
 
@@ -235,16 +249,26 @@ class TaobaoEngine:
         """
         with self._get_request_lock():
             was_stale = getattr(self, "_cookies_file_stale", False)
-            sig = read_file_signature(getattr(self, "cookies_path", None))
+            cookies_path = getattr(self, "cookies_path", None)
+            if cookies_path is None:
+                return  # not backed by a cookie file
+            sig = read_file_signature(cookies_path)
             if sig is None:
-                return
+                # The cookie file was deleted (logout / account cleanup): never
+                # keep sending the previous account's cookies.
+                self._drop_session_cookies()
+                self._cookies_file_sig = None
+                self._cookies_file_stale = False
+                raise self._missing_cookies_error()
             if not was_stale and sig == getattr(self, "_cookies_file_sig", None):
                 return
 
             data, loaded_sig = self._cookie_mgr.load_with_signature()
             if not data or loaded_sig is None:
+                self._drop_session_cookies()
+                self._cookies_file_sig = loaded_sig
                 self._cookies_file_stale = False
-                return
+                raise self._missing_cookies_error()
 
             self.cookies = data
             session = getattr(self, "session", None)

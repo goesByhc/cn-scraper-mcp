@@ -887,6 +887,53 @@ class TestTaobaoServerCaching:
         yield
         server._taobao_engine = None
 
+    @pytest.mark.parametrize("mode", ["delete", "empty"])
+    def test_deleted_or_emptied_cookie_file_stops_old_account(self, tmp_path, monkeypatch, mode):
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_old_1", "cookie2": "c2_old", "unb": "u_old"}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(cookie_file))
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+
+        eng = server._get_taobao_engine()
+        eng.http.get_json = Mock(return_value=(200, _normal_search_ret()))
+        assert len(server.taobao_search("华为mate70", limit=1)["items"]) == 1
+
+        if mode == "delete":
+            cookie_file.unlink()
+        else:
+            cookie_file.write_text("{}", encoding="utf-8")
+        calls_before = eng.http.get_json.call_count
+
+        res = server.taobao_search("华为mate70", limit=1)
+        assert "items" not in res
+        assert "Cookie" in json.dumps(res, ensure_ascii=False)
+        assert eng.http.get_json.call_count == calls_before  # nothing was sent
+        assert eng.cookies == {}
+        assert not any(True for _ in eng.session.cookies.jar)
+
+        # A fresh login file is picked up again by the same engine.
+        cookie_file.write_text(
+            json.dumps({"_m_h5_tk": "tk_new_1", "cookie2": "c2_new", "unb": "u_new"}),
+            encoding="utf-8",
+        )
+        assert len(server.taobao_search("华为mate70", limit=1)["items"]) == 1
+        assert server._get_taobao_engine() is eng
+        assert eng.cookies["cookie2"] == "c2_new"
+
+    def test_failed_path_swap_keeps_previous_engine(self, tmp_path, monkeypatch):
+        first = tmp_path / "a.json"
+        first.write_text(json.dumps({"_m_h5_tk": "tk_a_1", "cookie2": "c2_a"}), encoding="utf-8")
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(first))
+        eng1 = server._get_taobao_engine()
+
+        monkeypatch.setenv("TAOBAO_COOKIES_FILE", str(tmp_path / "missing.json"))
+        with pytest.raises(FileNotFoundError):
+            server._get_taobao_engine()
+        assert server._taobao_engine is eng1
+
     def test_reuses_engine_and_reloads_on_external_file_change(self, tmp_path, monkeypatch):
         cookie_file = tmp_path / "taobao.json"
         cookie_file.write_text(

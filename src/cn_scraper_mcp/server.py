@@ -176,7 +176,8 @@ def _get_taobao_engine():
         if previous is not None and previous.cookies_path == expected_path:
             return previous
 
-        _taobao_engine = None
+        # Build the replacement first: if it fails, the previous engine (and
+        # its rate-limit state) stays cached for the next attempt to inherit.
         engine = TaobaoEngine()
         if previous is not None:
             previous_http = getattr(previous, "http", None)
