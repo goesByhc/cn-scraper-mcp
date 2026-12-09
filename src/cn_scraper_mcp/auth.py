@@ -240,6 +240,63 @@ def read_file_signature(path: Path | str | None) -> tuple[int, int, bytes] | Non
     return (st.st_mtime_ns, st.st_size, digest)
 
 
+def write_private_json(path: Path | str, data: dict) -> Path:
+    """Atomically write *data* as private JSON credentials to *path*.
+
+    The temporary file is created already at mode ``0o600`` (``mkstemp`` then
+    explicit ``chmod`` so umask cannot widen it), flushed and ``fsync``-ed,
+    then ``os.replace``-d onto the resolved target.  Symlinks are followed and
+    the original file's uid/gid are preserved where the platform supports it.
+
+    Returns the resolved target path that was written.
+
+    Raises:
+        OSError: on filesystem failure (temporary file is always cleaned up).
+    """
+    target_path = Path(path).resolve()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        orig_stat = target_path.stat()
+        uid: int | None = orig_stat.st_uid
+        gid: int | None = orig_stat.st_gid
+    except OSError:
+        uid = gid = None
+
+    fd, tmp_path = tempfile.mkstemp(
+        dir=target_path.parent,
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        os.chmod(tmp_path, 0o600)
+        if uid is not None and gid is not None and hasattr(os, "chown"):
+            try:
+                os.chown(tmp_path, uid, gid)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_fh:
+            fd = -1
+            json.dump(data, tmp_fh, ensure_ascii=False, indent=2)
+            tmp_fh.flush()
+            os.fsync(tmp_fh.fileno())
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    return target_path
+
+
 # ═══════════════════════════════════════════════════════════════
 # CookieFileManager
 # ═══════════════════════════════════════════════════════════════
@@ -493,7 +550,6 @@ class CookieFileManager:
 
         try:
             target_path = raw_path.resolve()
-            orig_stat = target_path.stat()
             with open(target_path, encoding="utf-8") as fh:
                 existing = json.load(fh)
         except (json.JSONDecodeError, OSError) as exc:
@@ -516,27 +572,8 @@ class CookieFileManager:
             return False
 
         merged = {**existing, **clean_updates}
-        tmp_path: str | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=target_path.parent,
-                prefix=f".{target_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_fh:
-                tmp_path = tmp_fh.name
-                os.chmod(tmp_path, 0o600)
-                if hasattr(os, "chown"):
-                    try:
-                        os.chown(tmp_path, orig_stat.st_uid, orig_stat.st_gid)
-                    except OSError:
-                        pass
-                json.dump(merged, tmp_fh, ensure_ascii=False, indent=2)
-                tmp_fh.flush()
-            os.replace(tmp_path, target_path)
-            tmp_path = None
+            write_private_json(target_path, merged)
         except OSError as exc:
             logger.warning(
                 "Failed to persist updated cookies for %s (keys=%s): %s",
@@ -545,12 +582,6 @@ class CookieFileManager:
                 type(exc).__name__,
             )
             return False
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
 
         logger.info(
             "Persisted %d rotated cookie(s) for %s: names=%s",
@@ -670,6 +701,7 @@ __all__ = [
     "CookieFileManager",
     "check_all_cookies",
     "read_file_signature",
+    "write_private_json",
     # Constants
     "STALE_HOURS",
     "DEFAULT_COOKIE_DIR",

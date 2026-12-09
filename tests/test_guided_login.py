@@ -5,7 +5,6 @@ ALL mocks — no real browser, no Chrome, no filesystem side effects.
 
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -61,15 +60,17 @@ class TestGuidedLoginSuccess:
             with patch("cn_scraper_mcp.cookie_harvest.is_chrome_running", return_value=False):
                 with patch("cn_scraper_mcp.cookie_harvest.close_browser"):
                     with patch.object(CookieHarvester, "harvest_raw", return_value=raw):
-                        with patch.object(Path, "mkdir"):
-                            with patch("builtins.open") as mock_open:
-                                with patch.object(Path, "replace"):
-                                    result = guided_login("taobao", port=9222, timeout=2)
+                        with patch(
+                            "cn_scraper_mcp.cookie_harvest.write_private_json",
+                            side_effect=lambda path, data: path,
+                        ) as mock_write:
+                            result = guided_login("taobao", port=9222, timeout=2)
 
         assert result["status"] == "ok"
         assert result["method"] == "guided_login"
         assert result["count"] == 3
-        mock_open.assert_called_once()
+        mock_write.assert_called_once()
+        assert mock_write.call_args.args[1] == raw
 
     def test_weibo_login_detected(self):
         """Weibo login: SUB present -> success."""
@@ -79,10 +80,11 @@ class TestGuidedLoginSuccess:
             with patch("cn_scraper_mcp.cookie_harvest.is_chrome_running", return_value=False):
                 with patch("cn_scraper_mcp.cookie_harvest.close_browser"):
                     with patch.object(CookieHarvester, "harvest_raw", return_value=raw):
-                        with patch.object(Path, "mkdir"):
-                            with patch("builtins.open"):
-                                with patch.object(Path, "replace"):
-                                    result = guided_login("weibo", port=9222, timeout=2)
+                        with patch(
+                            "cn_scraper_mcp.cookie_harvest.write_private_json",
+                            side_effect=lambda path, data: path,
+                        ):
+                            result = guided_login("weibo", port=9222, timeout=2)
 
         assert result["status"] == "ok"
         assert result["count"] == 2
@@ -234,10 +236,11 @@ class TestGuidedLoginPortOverride:
                         with patch.object(
                             CookieHarvester, "harvest_raw", return_value=raw
                         ) as mock_hr:
-                            with patch.object(Path, "mkdir"):
-                                with patch("builtins.open"):
-                                    with patch.object(Path, "replace"):
-                                        result = guided_login("taobao", timeout=2)
+                            with patch(
+                                "cn_scraper_mcp.cookie_harvest.write_private_json",
+                                side_effect=lambda path, data: path,
+                            ):
+                                result = guided_login("taobao", timeout=2)
 
         assert result["status"] == "ok"
         assert mock_launch.call_args[0][0] == 9333

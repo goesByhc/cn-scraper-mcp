@@ -25,11 +25,15 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from pathlib import Path
 
-from cn_scraper_mcp.auth import AUTH_PROFILES, DEFAULT_COOKIE_DIR, CookieFileManager
+from cn_scraper_mcp.auth import (
+    AUTH_PROFILES,
+    DEFAULT_COOKIE_DIR,
+    CookieFileManager,
+    write_private_json,
+)
 from cn_scraper_mcp.engines.cdp import CDPClient, close_browser, is_chrome_running, launch_chrome
 from cn_scraper_mcp.logging import get_logger
 
@@ -243,23 +247,20 @@ class CookieHarvester:
             save_path = COOKIE_DIR / profile.cookie_filename
         else:
             save_path = CookieFileManager(platform).resolve_path()
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = save_path.with_suffix(".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(cookie_dict, f, ensure_ascii=False, indent=2)
-        tmp_path.replace(save_path)  # atomic on same filesystem
-
+        # Created at mode 0600 from the start so umask 022 cannot widen it.
+        # write_private_json also creates the parent directory if needed.
+        saved_path = write_private_json(save_path, cookie_dict)
         # Log names ONLY — never values
         cookie_names = sorted(cookie_dict.keys())
         logger.info(
             "Harvested %d cookies for %s: names=%s saved_to=%s",
-            len(cookie_names), platform, cookie_names, save_path,
+            len(cookie_names), platform, cookie_names, saved_path,
         )
 
         return {
             "platform": platform,
             "count": len(cookie_dict),
-            "saved_to": str(save_path),
+            "saved_to": str(saved_path),
             "status": "ok",
         }
 

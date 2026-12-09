@@ -340,6 +340,7 @@ class TestTaobaoItemDetail:
             "ret": ["FAIL_SYS_HSF_INVOKE_ERROR::服务异常"],
             "data": {},
         })
+        engine.http.rate_limit = Mock()
         body = """
         <script>var itemId = '123456';</script>
         <span class="mainTitle--abc" title="测试&amp;商品">测试商品</span>
@@ -359,6 +360,9 @@ class TestTaobaoItemDetail:
             "url": "https://item.taobao.com/item.htm?id=123456",
         }
         engine.session.get.assert_called_once()
+        # The page fallback bypasses HttpClient but must share its rate limiter.
+        engine.http.rate_limit.assert_called_once()
+        assert "item.taobao.com" in engine.http.rate_limit.call_args.args[0]
 
     def test_platform_error_is_not_mislabeled_as_not_found(self, engine):
         engine._mtop = Mock(return_value={
@@ -485,6 +489,69 @@ class TestTaobaoTokenPersistence:
         assert eng._get_token() == "h5apival"
         eng._persist_rotated_cookies()
         assert json.loads(cookie_file.read_text(encoding="utf-8"))["_m_h5_tk"] == "h5apival_3000"
+
+
+class TestTaobaoStaleTokenWriteback:
+    """A slow in-flight request must not overwrite cookies from a newer login."""
+
+    def test_inflight_request_discards_rotated_tokens_when_file_changed(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TAOBAO_MIN_INTERVAL", "0")
+        cookie_file = tmp_path / "taobao.json"
+        old_cookies = {
+            "_m_h5_tk": "old_account_tk_1000",
+            "_m_h5_tk_enc": "old_enc",
+            "cookie2": "old_c2",
+            "_tb_token_": "old_tb",
+        }
+        cookie_file.write_text(json.dumps(old_cookies), encoding="utf-8")
+
+        eng = TaobaoEngine(cookies_path=str(cookie_file))
+        request_started = threading.Event()
+        release_request = threading.Event()
+
+        def fake_get_json(url, **kwargs):
+            request_started.set()
+            assert release_request.wait(5), "test did not release the pending request"
+            # The old session responds after the re-login completed.
+            eng.session.cookies.set("_m_h5_tk", "old_rotated_tk_2000", domain=".taobao.com")
+            eng.session.cookies.set("_m_h5_tk_enc", "old_rotated_enc", domain=".taobao.com")
+            return (200, _normal_search_ret())
+
+        eng.http.get_json = Mock(side_effect=fake_get_json)
+
+        result_holder: dict = {}
+
+        def _run():
+            result_holder["result"] = eng.search("测试商品", limit=1)
+
+        worker = threading.Thread(target=_run)
+        worker.start()
+        assert request_started.wait(5), "request never started"
+
+        # Re-login writes a new account's cookies while the old request is in flight.
+        new_cookies = {
+            "_m_h5_tk": "new_account_tk_9000",
+            "_m_h5_tk_enc": "new_enc",
+            "cookie2": "new_c2",
+            "_tb_token_": "new_tb",
+        }
+        cookie_file.write_text(json.dumps(new_cookies), encoding="utf-8")
+        release_request.set()
+        worker.join(5)
+        assert not worker.is_alive(), "in-flight request did not finish"
+
+        # New file must be preserved; stale rotated tokens dropped.
+        assert json.loads(cookie_file.read_text(encoding="utf-8")) == new_cookies
+        assert result_holder["result"]["keyword"] == "测试商品"
+        assert eng._cookies_file_stale is True
+
+        # The engine picks up the newer file on its next request.
+        eng._reload_cookies_if_stale()
+        assert eng.cookies == new_cookies
+        assert eng._get_cookie("_m_h5_tk") == "new_account_tk_9000"
+        assert eng._get_token() == "new"  # token part before the first underscore
+        assert eng.cookies_file_sig == read_file_signature(cookie_file)
+        assert eng._cookies_file_stale is False
 
 
 class TestTaobaoRiskControlAndInterval:

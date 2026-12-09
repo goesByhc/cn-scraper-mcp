@@ -707,7 +707,10 @@ class TestCookieFileManagerUpdateCookies:
             encoding="utf-8",
         )
         symlink_file = link_dir / "taobao.json"
-        symlink_file.symlink_to(target_file)
+        try:
+            symlink_file.symlink_to(target_file)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlink creation not permitted on this platform: {exc}")
         monkeypatch.setattr("cn_scraper_mcp.auth.DEFAULT_COOKIE_DIR", link_dir)
 
         mgr = CookieFileManager("taobao")
@@ -749,6 +752,27 @@ class TestCookieFileManagerUpdateCookies:
         tmp_arg, uid_arg, gid_arg = chown_calls[0]
         assert Path(tmp_arg).parent == resolved_target.parent
         assert (uid_arg, gid_arg) == (1000, 1001)
+
+    @pytest.mark.skipif(
+        os.name != "posix", reason="POSIX file permission bits only"
+    )
+    def test_update_cookies_keeps_0600_under_umask_022(self, tmp_path):
+        """Replacing a 0644 credential file must not widen it to 0644 again."""
+        import stat as stat_module
+
+        cookie_file = tmp_path / "taobao.json"
+        cookie_file.write_text(json.dumps({"_m_h5_tk": "old_tk"}), encoding="utf-8")
+        os.chmod(cookie_file, 0o644)
+
+        old_umask = os.umask(0o022)
+        try:
+            mgr = CookieFileManager("taobao", cookies_path=str(cookie_file))
+            assert mgr.update_cookies({"_m_h5_tk": "new_tk"}) is True
+        finally:
+            os.umask(old_umask)
+
+        mode = stat_module.S_IMODE(cookie_file.stat().st_mode)
+        assert mode == 0o600
 
 
 # ═══════════════════════════════════════════════════════════════

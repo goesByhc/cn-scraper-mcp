@@ -6,6 +6,7 @@ ALL mocks — no real browser, websocket, or filesystem side effects.
 from __future__ import annotations
 
 import json
+import os
 from unittest.mock import patch
 
 import pytest
@@ -317,3 +318,29 @@ def test_harvest_taobao_respects_cookies_file_env(tmp_path, monkeypatch):
         "_m_h5_tk": "tk_custom",
         "cookie2": "c2_custom",
     }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission bits only")
+def test_harvest_replaces_credential_file_with_0600_under_umask_022(tmp_path, monkeypatch):
+    """Harvesting over a 0644 cookie file must leave a 0600 file (not 0644)."""
+    import stat as stat_module
+
+    monkeypatch.setattr("cn_scraper_mcp.cookie_harvest.COOKIE_DIR", tmp_path)
+    save_path = tmp_path / "taobao.json"
+    save_path.write_text(
+        json.dumps({"_m_h5_tk": "existing-token", "cookie2": "existing-cookie"}),
+        encoding="utf-8",
+    )
+    os.chmod(save_path, 0o644)
+
+    old_umask = os.umask(0o022)
+    try:
+        with _mock_cdp_client({"_m_h5_tk": "new-token", "cookie2": "new-cookie"}):
+            result = CookieHarvester().harvest("taobao", port=9222)
+    finally:
+        os.umask(old_umask)
+
+    assert result["status"] == "ok"
+    mode = stat_module.S_IMODE(save_path.stat().st_mode)
+    assert mode == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == ["taobao.json"]

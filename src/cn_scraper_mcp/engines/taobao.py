@@ -17,6 +17,7 @@ import hashlib
 import html as html_lib
 import http.cookiejar
 import json
+import logging
 import math
 import os
 import re
@@ -26,6 +27,8 @@ import time
 from cn_scraper_mcp.auth import CookieFileManager, read_file_signature
 from cn_scraper_mcp.errors import RateLimitError
 from cn_scraper_mcp.http import HttpClient
+
+logger = logging.getLogger("cn_scraper_mcp.engines.taobao")
 
 APPKEY = "12574478"
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Mobile/15E148 Safari/604.1"
@@ -165,7 +168,15 @@ class TaobaoEngine:
         return val if isinstance(val, str) and val else None
 
     def _persist_rotated_cookies(self) -> None:
-        """Persist rotated session cookies to disk if any tracked key changed."""
+        """Persist rotated session cookies to disk if any tracked key changed.
+
+        Guards against a stale writeback: if the cookie file changed on disk
+        since it was loaded (e.g. a re-login wrote fresh account cookies while
+        this request was in flight), the rotated tokens from the old session
+        are discarded and the engine reloads the newer file on its next
+        request.  The signature check and the write happen under the same
+        request lock.
+        """
         with self._get_request_lock():
             mgr = getattr(self, "_cookie_mgr", None)
             session = getattr(self, "session", None)
@@ -182,11 +193,54 @@ class TaobaoEngine:
             if not updates:
                 return
 
+            current_sig = read_file_signature(self.cookies_path)
+            if current_sig != getattr(self, "_cookies_file_sig", None):
+                # File was replaced underneath us (re-login / new account).
+                # Keep the newer file intact and reload it next request.
+                self._cookies_file_stale = True
+                logger.warning(
+                    "Skipped rotated cookie writeback for taobao: cookie file "
+                    "changed on disk since it was loaded (keys=%s)",
+                    sorted(updates),
+                )
+                return
+
             if mgr.update_cookies(updates):
                 self._cookies_file_sig = read_file_signature(self.cookies_path)
             # Update in-memory snapshot even if disk is read-only so we don't
             # repeatedly attempt failing writes for the same rotated values.
             self.cookies.update(updates)
+
+    def _reload_cookies_if_stale(self) -> None:
+        """Reload the cookie file when a discarded writeback marked it stale."""
+        with self._get_request_lock():
+            if not getattr(self, "_cookies_file_stale", False):
+                return
+            sig = read_file_signature(self.cookies_path)
+            if sig is None:
+                return
+            data = self._cookie_mgr.load()
+            if not data:
+                self._cookies_file_stale = False
+                return
+
+            self.cookies = data
+            session = getattr(self, "session", None)
+            cookies = getattr(session, "cookies", None)
+            if cookies is not None:
+                jar = cookies if isinstance(cookies, http.cookiejar.CookieJar) else getattr(cookies, "jar", None)
+                if isinstance(jar, http.cookiejar.CookieJar):
+                    # The file may belong to a different account now; drop
+                    # every cookie from the old session so nothing leaks over.
+                    jar.clear()
+                for key, val in data.items():
+                    try:
+                        cookies.set(key, val, domain=".taobao.com")
+                    except Exception:
+                        pass
+
+            self._cookies_file_sig = sig
+            self._cookies_file_stale = False
 
     @staticmethod
     def _format_ret(ret: object) -> str:
@@ -223,6 +277,7 @@ class TaobaoEngine:
         immediately on risk-control responses (RGV587 / FAIL_SYS_USER_VALIDATE).
         """
         with self._get_request_lock():
+            self._reload_cookies_if_stale()
             data = json.dumps(data_dict, separators=(",", ":"), ensure_ascii=False)
             last = None
 
@@ -422,7 +477,11 @@ class TaobaoEngine:
     def _detail_from_page(self, item_id: str) -> dict | None:
         """Parse stable public fields from the server-rendered item page."""
         with self._get_request_lock():
+            self._reload_cookies_if_stale()
             url = self._item_url(item_id)
+            # Share the same per-host minimum-interval budget as HttpClient even
+            # though this request bypasses it for native browser headers.
+            self.http.rate_limit(url)
             try:
                 # Let curl_cffi's Chrome impersonation supply its native browser
                 # headers. HttpClient's mobile fallback UA produces a different

@@ -227,12 +227,16 @@ class HttpClient:
                 # Retry on 5xx, not 4xx
                 if 500 <= status < 600:
                     if attempt < self.max_retries:
-                        delay = self.backoff_base * (2 ** attempt)
+                        delay = max(
+                            self.backoff_base * (2 ** attempt),
+                            self._rate_limit_remaining(host),
+                        )
                         logger.warning(
                             "[HttpClient] %s %s → %d, retrying in %.1fs",
                             method, short_url, status, delay,
                         )
                         time.sleep(delay)
+                        self._mark_request(host)
                         continue
                     # Max retries exhausted on 5xx
                     return (status, {"error": f"Server error {status} after {self.max_retries + 1} attempts", "detail": raw[:300], "_status": status, "_content_type": ct})
@@ -257,12 +261,16 @@ class HttpClient:
                     # 4xx — don't retry
                     return (status, {"_raw": body, "_content_type": e.headers.get("Content-Type", ""), "_status": status})
                 if 500 <= status < 600 and attempt < self.max_retries:
-                    delay = self.backoff_base * (2 ** attempt)
+                    delay = max(
+                        self.backoff_base * (2 ** attempt),
+                        self._rate_limit_remaining(host),
+                    )
                     logger.warning(
                         "[HttpClient] %s %s → %d, retrying in %.1fs",
                         method, short_url, status, delay,
                     )
                     time.sleep(delay)
+                    self._mark_request(host)
                     continue
                 return (status, {"_raw": body, "_content_type": e.headers.get("Content-Type", ""), "_status": status})
 
@@ -270,13 +278,17 @@ class HttpClient:
                 last_error = str(e)
                 short_url = self._short_url(full_url)
                 if attempt < self.max_retries:
-                    delay = self.backoff_base * (2 ** attempt)
+                    delay = max(
+                        self.backoff_base * (2 ** attempt),
+                        self._rate_limit_remaining(host),
+                    )
                     logger.warning(
                         "[HttpClient] %s %s → %s, retrying in %.1fs (attempt %d/%d)",
                         method, short_url, type(e).__name__, delay,
                         attempt + 1, self.max_retries + 1,
                     )
                     time.sleep(delay)
+                    self._mark_request(host)
                     continue
                 logger.error(
                     "[HttpClient] %s %s → %s after all retries",
@@ -339,15 +351,38 @@ class HttpClient:
             # Let caller handle retry logic — just pass through
             raise
 
+    def rate_limit(self, url: str) -> None:
+        """Public hook to wait for the per-host rate-limit slot of *url*.
+
+        Use this before any request that bypasses HttpClient (for example a
+        direct ``curl_cffi`` session call) so every outgoing request shares
+        the same minimum-interval budget.
+        """
+        host = urlparse(url).netloc
+        if host:
+            self._rate_limit(host)
+
+    def _rate_limit_remaining(self, host: str) -> float:
+        """Seconds still owed before the next request to *host* is allowed."""
+        if not host:
+            return 0.0
+        last = self._last_request_time.get(host)
+        if last is None:
+            return 0.0
+        elapsed = time.monotonic() - last
+        return max(0.0, self.rate_limit_interval - elapsed)
+
+    def _mark_request(self, host: str) -> None:
+        """Record that a request to *host* is starting now."""
+        if host:
+            self._last_request_time[host] = time.monotonic()
+
     def _rate_limit(self, host: str) -> None:
         """Enforce minimum interval between requests to the same host."""
-        now = time.monotonic()
-        last = self._last_request_time.get(host)
-        if last is not None:
-            elapsed = now - last
-            if elapsed < self.rate_limit_interval:
-                time.sleep(self.rate_limit_interval - elapsed)
-        self._last_request_time[host] = time.monotonic()
+        remaining = self._rate_limit_remaining(host)
+        if remaining > 0:
+            time.sleep(remaining)
+        self._mark_request(host)
 
     @staticmethod
     def _short_url(url: str) -> str:

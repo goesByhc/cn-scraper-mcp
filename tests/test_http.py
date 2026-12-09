@@ -428,6 +428,32 @@ class TestRateLimiting:
         ]
         assert len(rate_limit_sleeps) == 0
 
+    def test_503_retry_waits_at_least_min_interval(self):
+        """Transport retries must honor the per-host minimum interval."""
+        min_interval = 0.2
+        client = HttpClient(
+            max_retries=1, backoff_base=0.0, rate_limit_interval=min_interval
+        )
+        start_times: list[float] = []
+
+        def fake_request(method, url, **kwargs):
+            start_times.append(time.monotonic())
+            return MagicMock(
+                status_code=503,
+                text="service unavailable",
+                headers={"Content-Type": "text/plain"},
+            )
+
+        session = MagicMock()
+        session.request.side_effect = fake_request
+
+        status, _ = client.get_json("https://h5api.m.taobao.com/h5/test", session=session)
+
+        assert status == 503
+        assert len(start_times) == 2
+        gap = start_times[1] - start_times[0]
+        assert gap >= min_interval - 0.03, f"retry gap {gap:.3f}s < {min_interval}s"
+
 
 # ── session parameter (curl_cffi / custom) ─────────────────────────────────
 
